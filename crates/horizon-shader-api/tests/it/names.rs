@@ -428,6 +428,251 @@ fn entity_surface_brings_the_entity_stage_only_set_surface() {
     );
 }
 
+/// `[material] surface_material = true` brings the material stage alone `set_surface_material`,
+/// which a material without the key can't call, and the key is refused on another stage.
+/// `[frame] dynamic_lights` brings the material and entity stages `dynamic_light_volume` and
+/// `dynamic_light`, and no other stage a name; a pack without it that calls `dynamic_light` fails.
+#[test]
+fn dynamic_lights_bring_the_material_and_entity_stages_the_grid() {
+    let keyed = |replaced| {
+        pack_with(
+            "[frame]
+dynamic_lights = true
+",
+            replaced,
+        )
+    };
+    for kind in StageKind::ALL {
+        let composed = compose(&keyed(None), kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if matches!(kind, StageKind::Material | StageKind::Entity) {
+            expected.extend([
+                "dynamic_light_volume".to_owned(),
+                "dynamic_light".to_owned(),
+            ]);
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    let calls = (
+        "material.wgsl",
+        "fn material(input: MaterialInput) -> Surface {
+             let l = dynamic_light(input.position, input.normal);
+             return Surface(vec4<f32>(input.albedo.rgb * l.a, input.albedo.a));
+}
+",
+    );
+    check(&keyed(Some(calls))).unwrap();
+    assert!(check(&pack(Some(calls))).is_err());
+}
+
+/// `[shadow] stage = true` gives the material stage `ShadowInput` and `set_shadow_data1`, and
+/// `[shadow] data` the material, entity and post stages its targets; `shadow` must be there, may
+/// read nothing but the frame, and `data` needs the stage.
+#[test]
+fn a_shadow_stage_brings_its_input_and_its_data_to_the_stages_that_read_it() {
+    let keyed = |keys: &str, files: &[(&str, &str)]| {
+        let mut pack = pack_with(&format!("[shadow]\n{keys}"), None);
+        for (name, text) in files {
+            pack.files.insert((*name).into(), text.as_bytes().to_vec());
+        }
+        Pack::from_files(pack.files).unwrap()
+    };
+    let both = "stage = true\ndata = [\"rgba8\", \"rgba16f\"]\n";
+    let material = (
+        "material.wgsl",
+        "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n\
+         fn shadow(input: ShadowInput) -> vec4<f32> {\n    \
+         if input.color.a < 0.1 { discard; }\n    \
+         set_shadow_data1(vec4<f32>(input.normal * 0.5 + 0.5, f32(input.material)));\n    \
+         return vec4<f32>(input.color.rgb, f32(input.kind) + frame.time * 0.0);\n}\n",
+    );
+    for kind in StageKind::ALL {
+        let composed = compose(
+            &keyed(both, &[material]),
+            kind,
+            &format!("{}.wgsl", kind.name()),
+        );
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if kind == StageKind::Material {
+            expected.extend(["ShadowInput".to_owned(), "set_shadow_data1".to_owned()]);
+        }
+        if matches!(
+            kind,
+            StageKind::Material | StageKind::Entity | StageKind::Post
+        ) {
+            expected.extend(["shadow_data0".to_owned(), "shadow_data1".to_owned()]);
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    let reads = (
+        "post.wgsl",
+        "fn post(input: PostInput) -> vec4<f32> {\n    \
+         let d = textureLoad(shadow_data0, vec2<i32>(input.pixel), 0) + textureLoad(shadow_data1, vec2<i32>(0), 0);\n    \
+         return input.color + d * 0.0;\n}\n",
+    );
+    check(&keyed(both, &[material, reads])).unwrap();
+    // Without `shadow`, or with one that reads what the shadow pass doesn't bind.
+    let problems = |p: Vec<Problem>| {
+        p.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let missing = problems(check(&keyed(both, &[])).unwrap_err());
+    assert!(missing.contains("shadow"), "{missing}");
+    let reaching = (
+        "material.wgsl",
+        "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n\
+         fn shadow(input: ShadowInput) -> vec4<f32> {\n    \
+         return textureSampleLevel(reflection, reflection_sampler, vec2<f32>(0.5), 0.0);\n}\n",
+    );
+    let reached = problems(check(&keyed(both, &[reaching])).unwrap_err());
+    assert!(
+        reached.contains("`shadow` reaches `reflection`"),
+        "{reached}"
+    );
+    // `data` needs the stage, and the stage `[material]`.
+    let refused = |keys: &str| {
+        horizon_shader_api::Manifest::parse(&format!(
+            "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n{STAGES}[shadow]\n{keys}"
+        ))
+    };
+    assert!(refused("data = [\"rgba8\"]\n").is_err());
+    assert!(refused("stage = true\ndata = [\"rgba8\", \"rgba8\", \"rgba8\"]\n").is_err());
+    // `stage_option` needs the stage and names an option.
+    let option = "[[options]]\nid = \"bounce\"\nname = \"B\"\ntype = \"bool\"\ndefault = true\n";
+    assert!(refused(&format!("stage_option = \"bounce\"\n{option}")).is_err());
+    assert!(refused("stage = true\nstage_option = \"bounce\"\n").is_err());
+    refused(&format!(
+        "stage = true\nstage_option = \"bounce\"\n{option}"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn surface_material_brings_the_material_stage_only_set_surface_material() {
+    let keyed = |replaced| {
+        let mut pack = pack_with("", replaced);
+        let manifest = String::from_utf8(pack.files[MANIFEST].clone())
+            .unwrap()
+            .replace(
+                "[material]\nfile = \"material.wgsl\"\n",
+                "[material]\nfile = \"material.wgsl\"\nsurface_material = true\n",
+            );
+        pack.files.insert(MANIFEST.into(), manifest.into_bytes());
+        Pack::from_files(pack.files).unwrap()
+    };
+    for kind in StageKind::ALL {
+        let composed = compose(&keyed(None), kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if kind == StageKind::Material {
+            expected.extend(listed("material_surface"));
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    let calls = (
+        "material.wgsl",
+        "fn material(input: MaterialInput) -> Surface {\n    \
+         set_surface_material(0.5, 0.0, 0.0, 7u);\n    return Surface(input.albedo);\n}\n",
+    );
+    check(&keyed(Some(calls))).unwrap();
+    let problems = check(&pack(Some(calls))).unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.message.contains("set_surface_material")),
+        "{problems:?}"
+    );
+    let refused = horizon_shader_api::Manifest::parse(
+        "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+         [entity]\nfile = \"e.wgsl\"\nsurface_material = true\n",
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("`surface_material` is a key of [material] only"),
+        "{refused}"
+    );
+}
+
+/// `[material] surface_albedo = true` brings the material stage `set_surface_albedo` and the post
+/// and compute stages `scene_albedo` and `albedo_at`, no other stage a name; a material without
+/// the key can't call it, and the key is refused on another stage.
+#[test]
+fn surface_albedo_brings_the_material_its_setter_and_post_its_reader() {
+    let keyed = |replaced| {
+        let mut pack = pack_with("", replaced);
+        let manifest = String::from_utf8(pack.files[MANIFEST].clone())
+            .unwrap()
+            .replace(
+                "[material]
+file = \"material.wgsl\"
+",
+                "[material]
+file = \"material.wgsl\"
+surface_albedo = true
+",
+            );
+        pack.files.insert(MANIFEST.into(), manifest.into_bytes());
+        Pack::from_files(pack.files).unwrap()
+    };
+    for kind in StageKind::ALL {
+        let composed = compose(&keyed(None), kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        match kind {
+            StageKind::Material => expected.extend(listed("material_albedo")),
+            StageKind::Post | StageKind::Compute => expected.extend(listed("post_albedo")),
+            _ => {}
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    let calls = (
+        "material.wgsl",
+        "fn material(input: MaterialInput) -> Surface {
+             set_surface_albedo(input.albedo.rgb, input.light, input.ao);
+             return Surface(input.albedo);
+}
+",
+    );
+    check(&keyed(Some(calls))).unwrap();
+    let problems = check(&pack(Some(calls))).unwrap_err();
+    assert!(
+        problems.iter().any(|p| p.message.contains("set_surface_albedo")),
+        "{problems:?}"
+    );
+    let refused = horizon_shader_api::Manifest::parse(
+        "schema = 1
+id = \"p\"
+name = \"P\"
+version = \"1\"
+api = \"0.2\"
+         [entity]
+file = \"e.wgsl\"
+surface_albedo = true
+",
+    )
+    .unwrap_err();
+    assert!(
+        refused.contains("`surface_albedo` is a key of [material] only"),
+        "{refused}"
+    );
+}
+
 /// `[[resource]]` brings the frame's epochs and the reasons' constants to every stage of the pack
 /// that keeps resources, and to no other pack.
 #[test]

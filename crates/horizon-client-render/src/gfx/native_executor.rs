@@ -2,9 +2,9 @@
 //! and lifecycle callback of `ExternalPipeline` is the pack's method of the same name.
 
 use super::external::{
-    Capabilities, DisplacementPrepare, EntityLayers, ExternalPipeline, FrameStart, FrameState,
-    Near, OpaqueCopy, Refused, ShadowDraws, ShadowView, SkyPass, TerrainLayers, TimingSetup,
-    WorldOutput, WorldPost, WorldTargets,
+    Capabilities, DeferredRun, DisplacementPrepare, EntityLayers, ExternalPipeline, FrameStart,
+    FrameState, Near, OpaqueCopy, Refused, ShadowDraws, ShadowView, SkyPass, TerrainLayers,
+    TimingSetup, WorldOutput, WorldPost, WorldTargets,
 };
 use super::native_pack::{NativePack, install_kept};
 use super::pack_timing::PassTiming;
@@ -136,6 +136,14 @@ impl ExternalPipeline for NativePack {
 
     fn copy_opaque(&self, copy: OpaqueCopy<'_>) {
         self.frame.copy_world_opaque(copy);
+    }
+
+    fn prepare_deferred(&mut self, post: WorldPost<'_>) -> bool {
+        NativePack::prepare_deferred(self, post)
+    }
+
+    fn run_deferred(&self, run: DeferredRun<'_>) {
+        NativePack::run_deferred(self, run);
     }
 
     fn draw_weather(

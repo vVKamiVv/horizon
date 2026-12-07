@@ -216,6 +216,9 @@ impl Game<'_> {
     }
     fn reset_frame_stats(&mut self) {
         self.frame_stats.reset();
+        if let Some(r) = self.renderer.as_mut() {
+            r.reset_pass_times();
+        }
         if let Some(culler) = self.occlusion.asynchronous() {
             culler.reset_stats();
         }
@@ -1377,8 +1380,10 @@ impl Game<'_> {
                 if !(seconds.is_finite() && (0.0..=86_400.0).contains(&seconds)) {
                     return Err("bench takes 0 to 86400 seconds".into());
                 }
-                if self.pending_bench.is_some() {
-                    return Err("a benchmark is already running".into());
+                // A new bench replaces one still running: a client that went away can't stop its
+                // own, and would otherwise hold off every bench until it ran out.
+                if let Some((_, old, _)) = self.pending_bench.take() {
+                    let _ = old.send(json!({"error": "replaced by a newer bench"}).to_string());
                 }
                 self.reset_frame_stats();
                 self.pending_bench = Some((

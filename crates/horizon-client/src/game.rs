@@ -1140,6 +1140,13 @@ struct Game<'a> {
     /// Horizon Extras' dynamic lights this frame (`dynamic_lights.rs`), and how brightly each
     /// item glows (built the first time the extra is on).
     dynamic_lights: Vec<[f32; 4]>,
+    /// The dynamic lights' grid for a Horizon pack with `[frame] dynamic_lights`
+    /// (`dynamic_lights.rs`): its cells, what it was built for, frames since, and whether it
+    /// changed this frame.
+    dynamic_grid: Vec<u8>,
+    dynamic_grid_key: Option<([i32; 3], Vec<horizon_client::dynamic_light::GridSource>)>,
+    dynamic_grid_age: u32,
+    dynamic_grid_fresh: bool,
     luminance: std::cell::OnceCell<horizon_client::dynamic_light::Luminance>,
     /// Name tags drawn over everything (`RenderPipelines.TEXT_SEE_THROUGH`).
     see_through_vertices: Vec<Vertex>,
@@ -5872,7 +5879,13 @@ impl Game<'_> {
             // and disables their per-section GPU cache. Shader packs still need
             // per-entity span marks, so they keep the callback path.
             let block_entities = out.len();
-            if has_pack {
+            // A Horizon pack naming block entities in `[[entity_materials]]` needs them marked one
+            // by one too (`mark_block_entity`), so they skip the GPU cache.
+            let marked = self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.native_block_entity_materials());
+            if has_pack || marked {
                 let section_revision = |pos| r.block_entity_section_revision(pos);
                 static_block_entity_stats = if let Some(shadow_only_at) = &shadow_only_at {
                     let visible = camera_list.into_iter().chain(shadow_only.iter().copied());
@@ -6033,6 +6046,8 @@ impl Game<'_> {
             let packed = (u32::from(light >> 4) * 16) | ((u32::from(light & 15) * 16) << 8);
             let start = out.len();
             self.mark_motion(start, Self::MOTION_OBJECT | u64::from(f.id));
+            // Each its own run: the group's mark above reaches only the first.
+            self.mark_entity_material(start, "minecraft:falling_block", false);
             self.falling_model_vertices(f.state, f.start_pos, o, packed, &mut out);
             let tint = horizon_client::mobs::render::abgr(tint);
             for vertex in &mut out[start..] {
@@ -6188,6 +6203,8 @@ impl Game<'_> {
                         glint_uv: [0.0, 0.0],
                     });
                 }
+                // Each orb is a run of its own: the group's mark reaches only the first.
+                self.mark_entity_material(out.len() - 4, "minecraft:experience_orb", false);
                 self.lit_entity(out.len() - 4..out.len());
             }
         }
@@ -6217,6 +6234,10 @@ impl Game<'_> {
         self.mark_motion(out.len(), 0);
         // Particles (ParticleEngine.extract): camera-facing quads.
         self.mark_stage(out.len(), "PARTICLES");
+        let particles = out.len();
+        // Id 0, not that of a mark just before that drew nothing (an empty entity group).
+        let particle = horizon_client::gfx::native_entity::EntityKind::Particle;
+        self.mark_material(particles, "", particle);
         let world = &self.world;
         let particle_mode = self.settings.horizon.particle_culling;
         if particle_mode == horizon_client::graphics::ParticleCullingMode::Off {
@@ -6253,6 +6274,7 @@ impl Game<'_> {
             }
             self.finish_async_particle_culling();
         }
+        self.lit_particles(particles..out.len());
         self.mark_entity(out.len(), "minecraft:item");
         self.pickup_item_geometry(camera, alpha, out);
         self.mark_motion(out.len(), 0);
@@ -6278,6 +6300,8 @@ impl Game<'_> {
                 frame.outline_jobs.truncate(outline_jobs);
                 frame.outline_vertices = outline_vertices;
             }
+            // An empty run cuts the entity stage's runs back to `first` (`EntityRuns::push`).
+            self.lit_particles(first..first);
             self.entity_spans.borrow_mut().truncate(spans);
             self.entity_motion.borrow_mut().truncate(motion);
             self.glowing_vertices.borrow_mut().truncate(glowing);
@@ -9025,6 +9049,10 @@ impl Game<'_> {
         } else {
             self.gather_dynamic_lights(camera, alpha);
         }
+        pack_inputs.native_dynamic_light_count = self.dynamic_lights.len().min(16) as u32;
+        for (to, from) in (pack_inputs.native_dynamic_lights.iter_mut()).zip(&self.dynamic_lights) {
+            *to = *from;
+        }
         pr.lap("pr_lights");
         pack_inputs.frame_timing = self.frame_timing();
         pr.lap("pr_shader_inputs");
@@ -9149,8 +9177,15 @@ impl Game<'_> {
             entity_spans: &entity_spans,
             skin: skin.pending().then_some(&skin),
             glowing: &glowing,
-            dynamic_lights: &self.dynamic_lights,
+            // Gathered for a Horizon pack too; Horizon's own shaders only light by them under
+            // the option.
+            dynamic_lights: if self.settings.extras.dynamic_lights {
+                &self.dynamic_lights
+            } else {
+                &[]
+            },
             colored_lights: &colored_lights,
+            dynamic_light_grid: self.dynamic_grid_fresh.then_some(&self.dynamic_grid[..]),
             emissive_layers: &emissive_layers,
             lightning: horizon_client::gfx::lightning::Input {
                 bolts: &bolts,
@@ -11224,6 +11259,10 @@ impl<'a> Game<'a> {
             safe_start_proof: Default::default(),
             entity_vertices: Vec::new(),
             dynamic_lights: Vec::new(),
+            dynamic_grid: Vec::new(),
+            dynamic_grid_key: None,
+            dynamic_grid_age: 0,
+            dynamic_grid_fresh: false,
             luminance: Default::default(),
             see_through_vertices: Vec::new(),
             shadow_only_vertices: Default::default(),

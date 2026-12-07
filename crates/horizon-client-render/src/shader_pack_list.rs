@@ -3,8 +3,9 @@
 //! `shaders/` format, side by side.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use horizon_shader_api::{OptionKind, OptionPage, PackOption};
+use horizon_shader_api::{OptionKind, OptionPage, OptionProfile, PackOption};
 
 pub const DIR: &str = "shaderpacks";
 
@@ -30,6 +31,8 @@ pub struct Entry {
     pub values: Vec<f64>,
     /// Its options page's `[[pages]]`; empty for one page of every option.
     pub pages: Vec<OptionPage>,
+    /// Its `[[profiles]]`, which the Profile button steps through.
+    pub profiles: Vec<OptionProfile>,
     /// A Horizon pack that declares `[ray_tracing]`.
     pub traces: bool,
 }
@@ -80,6 +83,37 @@ impl Entry {
         let defaults = self.options.iter().map(|o| o.kind.default_constant());
         self.values = defaults.collect();
     }
+
+    /// The first profile whose values the options have now, if one does.
+    pub fn current_profile(&self) -> Option<usize> {
+        let set = |p: &OptionProfile| {
+            p.values
+                .iter()
+                .all(|&(i, v)| self.values.get(i) == Some(&v))
+        };
+        self.profiles.iter().position(set)
+    }
+
+    /// The options at the values of the profile after the one they match (`back`: before it),
+    /// or of the first (last) where they match none. Whether the pack has profiles.
+    pub fn step_profile(&mut self, back: bool) -> bool {
+        let n = self.profiles.len();
+        if n == 0 {
+            return false;
+        }
+        let next = match (self.current_profile(), back) {
+            (Some(at), false) => (at + 1) % n,
+            (Some(at), true) => (at + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
+        };
+        for &(i, v) in &self.profiles[next].values {
+            if let Some(value) = self.values.get_mut(i) {
+                *value = v;
+            }
+        }
+        true
+    }
 }
 
 /// The packs in `dir`, Horizon's first, each kind by title. A missing folder has none.
@@ -119,8 +153,17 @@ fn entry(path: &Path) -> Option<Entry> {
         // Its manifest's name; a pack that can't be read is still listed, under its file
         // name: picking it says why in the chat.
         let manifest = horizon_shader_api::Pack::read_manifest(path).ok();
-        let (key, title, options, pages, traces) = manifest.map_or_else(
-            || (file.clone(), file.clone(), Vec::new(), Vec::new(), false),
+        let (key, title, options, pages, profiles, traces) = manifest.map_or_else(
+            || {
+                (
+                    file.clone(),
+                    file.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
+            },
             |m| {
                 let traces = m.ray_tracing.is_some();
                 (
@@ -128,6 +171,7 @@ fn entry(path: &Path) -> Option<Entry> {
                     m.name,
                     m.options,
                     m.pages,
+                    m.profiles,
                     traces,
                 )
             },
@@ -140,6 +184,7 @@ fn entry(path: &Path) -> Option<Entry> {
             options,
             values: Vec::new(),
             pages,
+            profiles,
             traces,
         });
     }
@@ -155,8 +200,43 @@ fn entry(path: &Path) -> Option<Entry> {
         options: Vec::new(),
         values: Vec::new(),
         pages: Vec::new(),
+        profiles: Vec::new(),
         traces: false,
     })
+}
+
+/// `Pack::read_manifest`, kept while the file it comes from (the `.hshader`, or a folder's
+/// manifest) keeps its length and modification time. The game resolves the pick and reads its
+/// manifest every frame (`resolve`, the frame a pack asks for); parsing every pack's manifest
+/// each time took about 2 ms a frame. A file changed in the last 2 s is read afresh, as a clock
+/// coarser than two quick writes could leave one stamp on both.
+pub fn read_manifest(path: &Path) -> Result<Arc<horizon_shader_api::Manifest>, String> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    type Stamp = (u64, std::time::SystemTime);
+    type Read = Result<Arc<horizon_shader_api::Manifest>, String>;
+    static READ: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Read)>>> = LazyLock::new(Default::default);
+    let read = || horizon_shader_api::Pack::read_manifest(path).map(Arc::new);
+    let source = match path.is_dir() {
+        true => path.join(horizon_shader_api::MANIFEST),
+        false => path.to_owned(),
+    };
+    let Some(stamp) = std::fs::metadata(&source)
+        .ok()
+        .and_then(|m| Some((m.len(), m.modified().ok()?)))
+        .filter(|(_, at)| at.elapsed().is_ok_and(|age| age.as_secs() >= 2))
+    else {
+        return read();
+    };
+    let mut cache = READ.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((kept, manifest)) = cache.get(path)
+        && *kept == stamp
+    {
+        return manifest.clone();
+    }
+    let manifest = read();
+    cache.insert(path.to_owned(), (stamp, manifest.clone()));
+    manifest
 }
 
 /// Resolves a saved identity, migrating a legacy native filename when its manifest or the
@@ -187,7 +267,7 @@ pub fn resolve(dir: &Path, picked: &str) -> (String, PathBuf) {
     let native: Vec<_> = files
         .iter()
         .filter_map(|file| {
-            let manifest = horizon_shader_api::Pack::read_manifest(&dir.join(file)).ok()?;
+            let manifest = read_manifest(&dir.join(file)).ok()?;
             Some((file, manifest))
         })
         .collect();
@@ -442,6 +522,50 @@ pub fn show_value(kind: &OptionKind, v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A manifest is parsed once while its file stays, again once it changes, and every time
+    /// while it was written in the last 2 s.
+    #[test]
+    fn manifests_are_kept_while_their_file_stays() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-manifest-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(horizon_shader_api::MANIFEST);
+        let write = |version: &str, age: u64| {
+            std::fs::write(
+                &file,
+                format!(
+                    "schema = 1
+id = \"c\"
+name = \"C\"
+version = \"{version}\"
+api = \"0.2\"
+[[post]]
+file = \"p.wgsl\"
+"
+                ),
+            )
+            .unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        write("1", 60);
+        let first = read_manifest(&dir).unwrap();
+        assert!(Arc::ptr_eq(&first, &read_manifest(&dir).unwrap()));
+        write("2", 30);
+        let second = read_manifest(&dir).unwrap();
+        assert_eq!(second.version, "2");
+        write("3", 0);
+        let fresh = read_manifest(&dir).unwrap();
+        assert_eq!(fresh.version, "3");
+        assert!(!Arc::ptr_eq(&fresh, &read_manifest(&dir).unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn install(dir: &Path, file: &str, version: &str) {
         let manifest = format!(
@@ -702,6 +826,7 @@ mod tests {
             ],
             values: vec![1.0, 2.0, 1.0, 0.0],
             pages: Vec::new(),
+            profiles: Vec::new(),
             traces: false,
         };
         assert_eq!(entry.slider_position(0), Some(0.5));
@@ -751,6 +876,7 @@ mod tests {
             }],
             values: vec![0.0],
             pages: Vec::new(),
+            profiles: Vec::new(),
             traces: false,
         };
         let steps = float_steps(0.0, 1.0, 0.3) as u32;

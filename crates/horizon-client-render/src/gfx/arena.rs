@@ -1440,6 +1440,11 @@ mod tests {
         );
         translucent.release(0, rest, GRAIN);
         let key = |page: u32| page + flat::TRANSLUCENT_KEYS;
+        // No room for a block table: none made, and the next try makes it.
+        crate::gfx::frame_targets::NO_ROOM.set(1);
+        assert!(!flat.ensure_table(&device, key(0)));
+        assert_eq!(crate::gfx::frame_targets::NO_ROOM.get(), 0);
+        assert!(flat.ensure_table(&device, key(0)));
         let other_id = flat.add(&device, &mut encoder, &mut uploads, key(0), other, GRAIN);
         // Its solid quads in the section arena's page 0, its translucent ones here.
         let id = flat.add(&device, &mut encoder, &mut uploads, 0, 0, GRAIN);

@@ -38,6 +38,9 @@ pub struct BlockLight {
     table: LightTable,
     /// The world corner and the sources' revision the texture was last built for.
     built: Option<([i32; 3], u64)>,
+    /// The dynamic lights' grid (`[frame] dynamic_lights`, `dynamic_light::fill_grid`), binding 14.
+    dynamic: wgpu::Texture,
+    pub dynamic_view: wgpu::TextureView,
 }
 
 impl BlockLight {
@@ -62,13 +65,45 @@ impl BlockLight {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let side = crate::dynamic_light::GRID as u32;
+        let dynamic = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Native shader pack dynamic lights"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: side,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
         Self {
             view: texture.create_view(&Default::default()),
             texture,
             grid,
             table,
             built: None,
+            dynamic_view: dynamic.create_view(&Default::default()),
+            dynamic,
         }
+    }
+
+    /// Uploads the dynamic lights' grid the game filled (`dynamic_light::fill_grid`).
+    pub fn write_dynamic(&self, queue: &wgpu::Queue, cells: &[u8]) {
+        let side = crate::dynamic_light::GRID as u32;
+        queue.write_texture(
+            self.dynamic.as_image_copy(),
+            cells,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side * 4),
+                rows_per_image: Some(side),
+            },
+            self.dynamic.size(),
+        );
     }
 
     /// Places the grid around `camera`, rebuilding it when it moved or `revision` (of

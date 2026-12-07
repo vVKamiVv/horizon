@@ -358,8 +358,11 @@ fn refuses_what_this_build_does_not_read() {
     assert!(refused(no_stage).contains("no stage"));
     let mirror = format!("{no_stage}[sky]\nfile = \"sky.wgsl\"\n[reflection]\n");
     assert!(refused(&mirror).contains("[reflection] needs [material]"));
-    let many = (0..13).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
-    assert!(refused(&format!("{no_stage}{}", many.collect::<String>())).contains("13 post passes"));
+    let many = (0..101).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
+    assert!(
+        refused(&format!("{no_stage}{}", many.collect::<String>()))
+            .contains("101 post passes; a pack may chain 100 besides its deferred ones")
+    );
 }
 
 #[test]
@@ -588,6 +591,70 @@ fn png_bytes() -> Vec<u8> {
 }
 
 #[test]
+fn a_pack_has_3d_and_raw_textures() {
+    let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [sky]\nfile = \"s.wgsl\"\n";
+    let textures = "[[textures]]\nid = \"cloud\"\nfile = \"cloud.png\"\ndepth = 2\n\
+                    [[textures]]\nid = \"table\"\nfile = \"table.bin\"\nformat = \"r32f\"\n\
+                    size = [2, 1]\nfilter = \"nearest\"\n";
+    let dir = std::env::temp_dir().join(format!("horizon-pack-3d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(MANIFEST), format!("{head}{textures}")).unwrap();
+    std::fs::write(
+        dir.join("s.wgsl"),
+        "fn sky(input: SkyInput) -> vec4<f32> {\n    \
+         let c = textureSampleLevel(cloud, cloud_sampler, input.direction, 0.0);\n    \
+         let t = textureSampleLevel(table, table_sampler, input.direction.xy, 0.0).r;\n    \
+         return c * t;\n}\n",
+    )
+    .unwrap();
+    // Two slices of 2×1 stacked: a 2×2 PNG.
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 2, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[1; 16]).unwrap();
+    writer.finish().unwrap();
+    std::fs::write(dir.join("cloud.png"), png).unwrap();
+    let table: Vec<u8> = [0.5f32, 2.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+    std::fs::write(dir.join("table.bin"), &table).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    let report = horizon_shader_api::check(&pack).unwrap();
+    let (cloud, table_image) = (&report.textures[0].1, &report.textures[1].1);
+    assert_eq!((cloud.width, cloud.height, cloud.depth), (2, 1, 2));
+    assert_eq!(
+        (table_image.width, table_image.height, table_image.depth),
+        (2, 1, 1)
+    );
+    assert_eq!(table_image.texels, table);
+    // A raw file of the wrong length is the check's refusal.
+    std::fs::write(dir.join("table.bin"), [0u8; 3]).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    assert!(horizon_shader_api::check(&pack).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (bad, says) in [
+        ("file = \"t.bin\"\nsize = [2, 2]\n", "needs a format"),
+        ("file = \"t.bin\"\nformat = \"r8\"\n", "needs size"),
+        (
+            "file = \"t.bin\"\nformat = \"r32f\"\nsize = [2, 2]\n",
+            "nearest",
+        ),
+        (
+            "file = \"t.bin\"\nformat = \"bgr\"\nsize = [2, 2]\n",
+            "one of",
+        ),
+        ("file = \"t.png\"\nformat = \"r8\"\n", "a PNG is rgba8"),
+        ("file = \"t.png\"\ndepth = 0\n", "depth 0"),
+        ("file = \"t.png\"\ndepth = 300\n", "depth 300"),
+    ] {
+        let e = refused(&format!("{head}[[textures]]\nid = \"t\"\n{bad}"));
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}
+
+#[test]
 fn a_pack_texture_is_declared_for_every_stage_and_decoded() {
     let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
                 [sky]\nfile = \"s.wgsl\"\n";
@@ -611,7 +678,7 @@ fn a_pack_texture_is_declared_for_every_stage_and_decoded() {
     let report = horizon_shader_api::check(&pack).unwrap();
     let image = &report.textures[0].1;
     assert_eq!((image.width, image.height), (2, 1));
-    assert_eq!(image.rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
+    assert_eq!(image.texels, [255, 0, 0, 255, 0, 255, 0, 255]);
     // A file that is no PNG is the check's refusal, not a panic.
     std::fs::write(dir.join("noise.png"), b"nope").unwrap();
     let pack = Pack::read(&dir).unwrap();
@@ -738,6 +805,17 @@ fn materials_name_blocks_and_move_sprites_to_the_translucent_pass() {
         m.material_blocks(),
         "block.7=oak_log grass_block:snowy=true\n"
     );
+    assert!(!m.material_block_tags());
+    // A block tag goes to `block.properties` as Iris writes one, resolved against the world's tags.
+    let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [material]\nfile = \"m.wgsl\"\n[[materials]]\nid = 3\n";
+    let tagged = Manifest::parse(&format!(
+        "{head}blocks = [\"#logs\", \"#c:ores\", \"stone\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(tagged.material_blocks(), "block.3=%logs %c:ores stone\n");
+    assert!(tagged.material_block_tags());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#\"]\n")).is_err());
     assert_eq!(
         m.translucent_layers(&[(0, 9), (2, 8)], 4),
         [false, false, true, false]
@@ -758,6 +836,155 @@ fn reads_particle_lights_and_refuses_bad_ones() {
     assert_eq!(m.particle_lights[0].reach, 4.0);
     assert!(refused(&entry("color = [2.0, 0.0, 0.0]\nreach = 4.0")).contains("0..=1"));
     assert!(refused(&entry("color = [1.0, 1.0, 1.0]\nreach = 40.0")).contains("reach"));
+}
+
+#[test]
+fn reads_dimension_keys_and_refuses_bad_ones() {
+    let with = |entries: &str| format!("{}{entries}", sample_text());
+    let m = Manifest::parse(&with(
+        "[[dimensions]]\nkey = 2\ndimensions = [\"the_nether\", \"twilightforest:*\"]\n         [[dimensions]]\nkey = 3\ndimensions = [\"*\"]\n",
+    ))
+    .unwrap();
+    let key = |name| horizon_shader_api::manifest::dimension_key(&m.dimensions, name);
+    assert_eq!(key("minecraft:the_nether"), 2);
+    assert_eq!(key("twilightforest:twilight_forest"), 2);
+    // The first entry naming it wins; none at all, 0.
+    assert_eq!(key("minecraft:overworld"), 3);
+    assert_eq!(
+        horizon_shader_api::manifest::dimension_key(&[], "minecraft:overworld"),
+        0
+    );
+    let zero = refused(&with("[[dimensions]]\nkey = 0\ndimensions = [\"end\"]\n"));
+    assert!(zero.contains("1 or more"), "{zero}");
+    let empty = refused(&with("[[dimensions]]\nkey = 1\ndimensions = []\n"));
+    assert!(empty.contains("needs dimensions"), "{empty}");
+}
+
+#[test]
+fn reads_biome_keys_and_refuses_bad_ones() {
+    use horizon_shader_api::manifest::biome_key;
+    let with = |entries: &str| format!("{}{entries}", sample_text());
+    let m = Manifest::parse(&with(
+        "[[biomes]]\nkey = 1\nbiomes = [\"swamp\", \"mangrove_swamp\"]\n[[biomes]]\nkey = 2\nbiomes = [\"*desert*\", \"terralith:*\"]\n",
+    ))
+    .unwrap();
+    assert_eq!(biome_key(&m.biomes, "minecraft:swamp"), 1);
+    assert_eq!(biome_key(&m.biomes, "minecraft:desert"), 2);
+    assert_eq!(biome_key(&m.biomes, "terralith:alpine_grove"), 2);
+    assert_eq!(biome_key(&m.biomes, "minecraft:plains"), 0);
+    let zero = refused(&with("[[biomes]]\nkey = 0\nbiomes = [\"swamp\"]\n"));
+    assert!(zero.contains("1 or more"), "{zero}");
+    let empty = refused(&with("[[biomes]]\nkey = 1\nbiomes = []\n"));
+    assert!(empty.contains("needs biomes"), "{empty}");
+}
+
+#[test]
+fn reads_profiles_and_refuses_bad_ones() {
+    let with = |entries: &str| format!("{}{entries}", sample_text());
+    let m = Manifest::parse(&with(
+        "[[profiles]]\nid = \"low\"\nname = \"Low\"\nvalues = { samples = 1, reflections = false, tonemap = \"None\" }\n[[profiles]]\nid = \"high\"\nname = \"High\"\ndescription = \"For fast GPUs.\"\nvalues = { samples = 16, saturation = 1 }\n",
+    ))
+    .unwrap();
+    let options = |id: &str| m.options.iter().position(|o| o.id == id).unwrap();
+    assert_eq!(m.profiles.len(), 2);
+    assert_eq!(m.profiles[0].name, "Low");
+    let mut low = m.profiles[0].values.clone();
+    low.sort_by_key(|v| v.0);
+    let mut want = vec![
+        (options("samples"), 1.0),
+        (options("reflections"), 0.0),
+        (options("tonemap"), 0.0),
+    ];
+    want.sort_by_key(|v| v.0);
+    assert_eq!(low, want);
+    // An integer works for a float option; out of range, the wrong type or no option is refused.
+    assert!(m.profiles[1].values.contains(&(options("saturation"), 1.0)));
+    for (bad, says) in [
+        ("values = { samples = 99 }", "isn't one of"),
+        ("values = { reflections = 1 }", "isn't one of"),
+        ("values = { tonemap = \"Loud\" }", "isn't one of"),
+        ("values = { nothing = 1 }", "no option"),
+        ("values = {}", "sets no option"),
+    ] {
+        let e = refused(&with(&format!(
+            "[[profiles]]\nid = \"p\"\nname = \"P\"\n{bad}\n"
+        )));
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+    let twice = refused(&with(
+        "[[profiles]]\nid = \"p\"\nname = \"P\"\nvalues = { samples = 2 }\n[[profiles]]\nid = \"p\"\nname = \"Q\"\nvalues = { samples = 3 }\n",
+    ));
+    assert!(twice.contains("declared twice"), "{twice}");
+}
+
+#[test]
+fn reads_entity_materials_and_refuses_bad_ones() {
+    use horizon_shader_api::manifest::entity_material;
+    let with = |entries: &str| {
+        format!(
+            "schema = 1
+id = \"t\"
+name = \"t\"
+version = \"1\"
+api = \"0.2\"
+[entity]
+file = \"e.wgsl\"
+{entries}"
+        )
+    };
+    let m = Manifest::parse(&with(
+        "[[entity_materials]]
+id = 2
+entities = [\"spider\", \"cave_spider\"]
+block_entities = [\"*_sign\"]
+[[entity_materials]]
+id = 7
+entities = [\"*\"]
+[[entity_materials]]
+id = 300
+items = [\"*_ingot\"]
+",
+    ))
+    .unwrap();
+    let e = &m.entity_materials;
+    assert_eq!(entity_material(e, "minecraft:spider", 0), 2);
+    assert_eq!(entity_material(e, "minecraft:oak_sign", 1), 2);
+    // Entities, block entities and items are named apart; the first entry naming one wins.
+    assert_eq!(entity_material(e, "minecraft:chest", 1), 0);
+    assert_eq!(entity_material(e, "minecraft:zombie", 0), 7);
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 2), 300);
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 0), 7);
+    // The hand and particles have none.
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 4), 0);
+    let bad = [
+        (
+            "id = 65536
+entities = [\"pig\"]",
+            "not in 1..=65535",
+        ),
+        (
+            "id = 0
+entities = [\"pig\"]",
+            "not in 1..=65535",
+        ),
+        ("id = 1", "needs entities, block_entities or items"),
+    ];
+    for (entry, why) in bad {
+        let r = refused(&with(&format!(
+            "[[entity_materials]]
+{entry}
+"
+        )));
+        assert!(r.contains(why), "{r}");
+    }
+    let sky = format!(
+        "{}[[entity_materials]]
+id = 1
+entities = [\"pig\"]
+",
+        sample_text()
+    );
+    assert!(refused(&sky).contains("give it an [entity]"));
 }
 
 #[test]
@@ -960,7 +1187,38 @@ fn the_frame_tonemap_and_entity_keys_are_checked() {
         ),
         (
             format!("{SMALLEST}[entity]\nfile = \"e.wgsl\"\nclouds = false\n"),
-            "`clouds`, `sun`, `moon`, `stars` and `sun_path_rotation` are keys of [sky] only",
+            "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+             `moon_period` and `moon_period_option` are keys of [sky] only",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nscale = 0.3\n"),
+            "[sky] scale 0.3 is not one of",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\noutput = \"sky\"\n"),
+            "`scale` and `output` are keys of [[post]] only",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period = 0.5\n"),
+            "[sky] moon_period 0.5 is not in",
+        ),
+        (
+            format!(
+                "{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period = 8.0\nmoon_period_option = \"orbit\"\n"
+            ),
+            "sky.moon_period_option: `orbit` is no option",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nsun_path_rotation_option = \"tilt\"\n"),
+            "sky.sun_path_rotation_option: `tilt` is no int or choice of tilts in -90..=90",
+        ),
+        (
+            format!(
+                "{SMALLEST}[sky]\nfile = \"s.wgsl\"\nsun_path_rotation_option = \"tilt\"\n\
+                 [[options]]\nid = \"tilt\"\nname = \"Tilt\"\ntype = \"choice\"\n\
+                 values = [\"0\", \"120\"]\ndefault = \"0\"\n"
+            ),
+            "sky.sun_path_rotation_option: `tilt` is no int or choice of tilts in -90..=90",
         ),
         (
             format!("{SMALLEST}[entity]\nfile = \"e.glsl\"\n"),

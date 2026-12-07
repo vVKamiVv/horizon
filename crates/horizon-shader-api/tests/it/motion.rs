@@ -30,8 +30,8 @@ const READER: &str = "fn post(input: PostInput) -> vec4<f32> {\n\
 
 /// The 0.2 post stage `PLAIN` composed as before `[motion]` (`origin/main` at a51b2d4105), but
 /// for the frame's fog fields and `history`, gone since for every pack, and `surface_at`'s
-/// wider depth tolerance.
-const STAGE_SHA: &str = "f9f2287354deb6794e247ae9d1491a4a0c518bc45d52a4ebda762466a76e1cd2";
+/// wider depth tolerance and packed layout.
+const STAGE_SHA: &str = "0b3cf896aeff7607d67720ce9bc45229260710efff1983b79382b6d8e05440d1";
 
 #[test]
 fn a_pack_without_motion_composes_as_before() {

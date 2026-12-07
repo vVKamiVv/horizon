@@ -158,6 +158,11 @@ impl BossOverlay {
     pub fn should_create_world_fog(&self) -> bool {
         self.events.iter().any(|e| e.fog)
     }
+    /// The translation key of the first bar's name (the top one), `Some(None)` for a name
+    /// without one; `None` without bars.
+    pub fn first_key(&self) -> Option<Option<&str>> {
+        self.events.first().map(|e| e.name.translation_key())
+    }
     /// The bars `extractRenderState` walks, with the lerped progress.
     pub fn bars(&self, now: u128) -> Vec<BossBar> {
         self.events

@@ -130,7 +130,31 @@ impl Game<'_> {
         if let Some(renderer) = &mut self.renderer {
             renderer.release_surface();
         }
-        let mut renderer = match self.renderer_for(window, &self.pack, &self.gui) {
+        // Made beside the old one, whose world can fill video memory: running out fails here
+        // and keeps the old renderer instead of reaching wgpu's fatal handler (#35).
+        let device = self.renderer.as_ref().map(|r| r.device.clone());
+        let scopes = device.as_ref().map(|d| {
+            let validation = d.push_error_scope(wgpu::ErrorFilter::Validation);
+            (validation, d.push_error_scope(wgpu::ErrorFilter::OutOfMemory))
+        });
+        // wgpu's own helpers panic on what running out left invalid (`create_buffer_init`).
+        let made = horizon_client::crash::contain(|| {
+            self.renderer_for(window, &self.pack, &self.gui)
+        });
+        let memory = scopes.and_then(|(validation, memory)| {
+            let memory = pollster::block_on(memory.pop());
+            let validation = pollster::block_on(validation.pop());
+            match (memory, validation) {
+                (None, Some(error)) => panic!("wgpu error: {error}"),
+                (memory, _) => memory,
+            }
+        });
+        let made = match (memory, made) {
+            (Some(error), _) => Err(format!("video memory is full ({error})").into()),
+            (None, Ok(made)) => made,
+            (None, Err(panic)) => panic!("{panic}"),
+        };
+        let mut renderer = match made {
             Ok(renderer) => renderer,
             Err(error) => {
                 if let Some(renderer) = &mut self.renderer {

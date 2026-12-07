@@ -3,7 +3,7 @@
 use crate::check::{MAX_EXPRESSIONS, MAX_TEXTURE_READS};
 use crate::inputs::{
     COMPUTE_INPUT, DISPLACEMENT_INPUT, Frame, LIT_TINT, MATERIAL_INPUT, RAY_HIT, SHADED_TINT,
-    SURFACE, Struct,
+    SHADOW_INPUT, SURFACE, Struct,
 };
 use crate::kept::{
     Element, Format, MAX_BEFORE_WORLD, MAX_BUFFER_BYTES, MAX_COMPUTE_POST,
@@ -44,7 +44,8 @@ fn shaded_table(s: &Struct) -> String {
     input_table(s, true)
 }
 
-/// `table` with the rows of the fields a pack's files may add (`inputs::light_source`,
+/// `table` with the rows of the fields a pack's files may add (`inputs::ENTITY_MATERIAL` in
+/// `EntityInput`, `inputs::light_source`,
 /// `LIT_TINT` in `MaterialInput`, then `SHADED_TINT` where `shaded`), in the order the struct
 /// has them.
 fn input_table(s: &Struct, shaded: bool) -> String {
@@ -52,8 +53,10 @@ fn input_table(s: &Struct, shaded: bool) -> String {
     out.pop();
     let lit = (s.name == MATERIAL_INPUT.name).then_some(&LIT_TINT);
     let shaded = shaded.then_some(&SHADED_TINT);
-    for f in crate::inputs::light_source(s)
-        .iter()
+    let material = (s.name == "EntityInput").then_some(&crate::inputs::ENTITY_MATERIAL);
+    for f in material
+        .into_iter()
+        .chain(crate::inputs::light_source(s))
         .chain(lit)
         .chain(shaded)
     {
@@ -90,7 +93,8 @@ the frame stores gamma (`[frame] blend`, below).
   `block_light_color`; `RayHit` `albedo` and `tint`; every colour texture a stage samples (`scene_color`, `previous`,
   the pack's targets and kept resources, `opaque_color`, `reflection`, `shadow_color`).
 - **Data:** depth, normals, `light` levels, `emission`, every channel of the LabPBR maps, and the pack's
-  `[[textures]]`.
+  `[[textures]]`. Every stage's prelude declares the pack's `[[textures]]` entry i in group 3 at binding 16 + i
+  (`var <id>: texture_2d<f32>`, or `texture_3d<f32>` with `depth`) and its sampler `<id>_sampler` at 24 + i.
 - **`[[lights]]` and `[[particle_lights]]` colours** are written in vanilla's gamma, and Horizon decodes
   them: `block_light_color` and `colored_light` are linear. `block_light_colors` holds them as written; read it through
   `block_light_color`.
@@ -462,16 +466,27 @@ texture and the layer's opacity, or under `\"pack\"` on the returned alpha), the
 then fog (the pack's own under `[frame] fog = \"pack\"`). A pack without `[entity]` is drawn as before, and sees
 none of this stage's names; the rule for new names holds for the stage as for the others.
 
-**What the game draws through the stage so far: entities and block entities** (`kind` 0 and 1). Until a later
-release brings them in, Horizon lights the rest itself, exactly as without the stage: dropped and framed items and
-what a block or a display entity shows of one (`kind` 2), what flies as its item (a snowball, a potion, a fireball,
-an eye of ender), firework rockets, particles (`kind` 4), the fire on a burning entity, a guardian's beam, a lead's
-rope, name tags and text, and the first-person hand. Some draws stay Horizon's for good: beacon beams, the beams of
-End crystals, End portals and gateways, breaking cracks, energy swirls, lightning and other additive glows.
+**What the game draws through the stage so far:** entities and block entities (`kind` 0 and 1), dropped items and
+those in item frames and item displays (`kind` 2), the first-person hand and what it holds (`kind` 3) and particles
+(`kind` 4), glows added onto the picture (`kind` 5: a resource pack's glowing particles and the ender dragon's eyes,
+no depth writes, and its death rays, which write depth; fog fades them out, or gives a glowing particle its colour as it gives particles theirs), translucent
+ones (stained glass, ice, a slime block; spell and cloud particles) blended as Horizon blends
+them (improved transparency never runs while a pack is on, as Iris turns off Fabulous). Under `[entity] surface =
+true` the translucent ones, the glows and the hand write the colour alone, not the surface. Until a later release
+brings them in, Horizon lights the rest itself, exactly as without the stage: what a block
+shows of an item (a campfire's food, a shelf's items), what flies as its item (a snowball, a potion, a fireball, an
+eye of ender), firework rockets, the fire on a burning entity, a guardian's beam, a lead's rope, name tags and
+text. Some draws stay Horizon's for good: beacon beams, the beams of End crystals, End portals and gateways,
+breaking cracks, energy swirls, lightning and other additive glows.
+
+The first-person hand is drawn last in the world, before the post stages, with its depth in the nearest half of the
+range: in front of the whole world, and read by `scene_depth` and the post stages as within a tenth of a block. With
+frame generation, or a native mod's hook after the world, Horizon draws it over the finished frame instead, as
+without the stage. What it holds has its item's `entity_material`, the arm 0.
 
 An item an entity holds or wears as its model (a sword in a hand, a block on a head) reaches the stage with the
 entity, unless its texture has see-through pixels (stained glass, ice, a slime block): that one is drawn with the
-translucent items, and stays Horizon's until items draw through the stage. A block drawn as an entity (a falling
+translucent items, still with the entity's `kind` and `entity_material`. A block drawn as an entity (a falling
 block, primed TNT, a block display) or as a block entity (a block a piston moves) reaches the stage too. These have
 vanilla's shade already in `tint`, and `shade` 1: their vertices carry the two as one colour so far. A sign's board
 and a bed are block terrain, the material stage's.
@@ -524,7 +539,7 @@ other stage does. `horizon-shader check` takes it; **the game doesn't draw it ye
   - `MOTION_NO_HISTORY` (3): every pixel on the first frame and after a gap (`frame.delta_time` 0), and a point last
     frame's camera had behind it. `delta` is 0.
 - The vectors come from the unjittered projections, so they line up with `scene_depth`.
-- Not covered: the first-person hand (drawn after the pack's tone map), translucent surfaces that write no depth
+- Not covered: the first-person hand (no vectors of its own), translucent surfaces that write no depth
   (translucent items, most particles, weather), and terrain moved by a `[vertex]` stage, whose last place Horizon
   doesn't know.
 
@@ -576,6 +591,15 @@ pub fn markdown() -> String {
                     gives at the point's height less the depth at the texture's mean height, pinned at the face's \
                     edges and easing out over the last quarter of the distance.\n\n";
             out += &table(&DISPLACEMENT_INPUT, None);
+            out += "Under `[shadow] stage = true` the stage also defines \
+                    `fn shadow(input: ShadowInput) -> vec4<f32>`, called in the shadow pass for each texel of \
+                    the map that solid or translucent terrain or an entity covers, where Horizon's cutout keeps \
+                    it. What it returns goes to `shadow_data0` and what it gives `set_shadow_data1` (0 unless \
+                    set) to `shadow_data1`, the `[shadow] data` targets, cleared to 0 each frame; where \
+                    translucent terrain is nearer the light than the solid, they hold the translucent's. The \
+                    material, entity, post and compute stages read them at bindings 88 and 89. `shadow` reads \
+                    the frame alone, and the map is drawn every frame (no Shadow Cache).\n\n";
+            out += &table(&SHADOW_INPUT, None);
         }
         out += &format!(
             "Resources (bind group {GROUP}):\n\n| Binding | Declaration | Meaning |\n| --- | --- | --- |\n"
@@ -625,7 +649,14 @@ pub fn markdown() -> String {
                     - `fn surface_at(texel: vec2<i32>) -> SurfaceData`: the solid terrain's surface at a pixel, as the \
                     material stage's `set_surface` left it, and under `[entity] surface = true` an entity's, as the entity \
                     stage's left it: `present` (false where the sky, water, glass, a particle or an entity without the key \
-                    shows instead), `normal` (world axes), `smoothness` and `data`.\n";
+                    shows instead), `normal` (world axes), `smoothness` (to 8 bits) and `data` (to 8 significant bits), and \
+                    `set_surface_material`'s `reflectance`, `porosity`, `emission` (to 8 bits) and `id` (16 bits), 0 where \
+                    it isn't called.\n\
+                    - `fn albedo_at(texel: vec2<i32>) -> AlbedoData`, under `[material] surface_albedo = true` only: what the \
+                    material stage's `set_surface_albedo` stored where `surface_at` has its point (`scene_albedo`, binding 12, \
+                    a second target): `present`, `albedo`, block and sky `light` and `ao`, 8 bits each; an entity's under \
+                    `[entity] surface = true` (its texture's colour times its tint, its light, `ao` 1). For deferred passes \
+                    that light the terrain again. Terrain draws single-sampled under the key: 4x MSAA is off for the pack.\n";
         }
         if kind == StageKind::Material {
             out += "- `fn block_texture(uv: vec2<f32>) -> vec4<f32>`: the surface's block texture at `uv`, anywhere on \
@@ -643,15 +674,40 @@ pub fn markdown() -> String {
                     `fn block_specular_map_level(uv: vec2<f32>, lod: f32) -> vec4<f32>`: the same at the block texture's mip level `lod`.\n\
                     - `fn block_pbr_size() -> vec2<f32>`: the LabPBR maps' size in texels.\n\
                     - `fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32)`: what the post stage's \
-                    `surface_at` reads for this point of solid terrain (`data` the pack's own; the face's normal and 0, 0 unset).\n";
+                    `surface_at` reads for this point of solid terrain (`data` the pack's own; the face's normal and 0, 0 unset).\n\
+                    - `fn set_surface_material(reflectance: f32, porosity: f32, emission: f32, id: u32)`, under `[material] surface_material = true` only: the rest of what \
+                    `surface_at` reads, for deferred passes that light or reflect by material: LabPBR's specular green \
+                    (F0, or a metal), blue (porosity, or subsurface) and alpha (emission), 0..1 to 8 bits each, and 16 \
+                    bits of the pack's own (`id`, say the block's material); 0 for all where it isn't called.\n\
+                    - `fn set_surface_albedo(albedo: vec3<f32>, light: vec2<f32>, ao: f32)`, under `[material] surface_albedo = \
+                    true` only: what the post stage's `albedo_at` reads for this point of solid terrain, a second target beside \
+                    `surface_at`'s: the colour before light, block and sky light (as `input.light`) and ambient occlusion, 0..1 \
+                    to 8 bits each; absent where it isn't called.\n";
+        }
+        if matches!(kind, StageKind::Material | StageKind::Entity) {
+            out += "- `fn dynamic_light(position: vec3<f32>, normal: vec3<f32>) -> vec4<f32>`, under `[frame] \
+                    dynamic_lights = true` only: the light held and dropped light-giving items and burning entities \
+                    give the camera-relative `position` on a surface facing `normal`, spread as block light is, so \
+                    walls stop it: a the level there over 15, rgb the `[[lights]]` colour as written scaled to a \
+                    brightest channel of the level at the source over 15 (0 for a source the pack gives no colour), \
+                    so `(max(rgb) - a) * 15` is how many blocks it came; where two lights reach, the brighter by the inverse square of the blocks each came. From a 64-block grid round the camera's block (`dynamic_light_volume`, \
+                    binding 14), read half a block out along `normal`; 0 outside it.\n";
+        }
+        if matches!(kind, StageKind::Material | StageKind::Entity) {
+            out += "- `fn block_light_color(position: vec3<f32>) -> vec4<f32>`: the colour of the block light at the \
+                    camera-relative `position` (rgb, linear) and how strongly it reaches it (a, 0 where none does), \
+                    from `block_light_colors`; block light keeps its own brightness, this is its colour only.\n";
         }
         if kind == StageKind::Entity {
-            out += "- `fn block_light_color(position: vec3<f32>) -> vec4<f32>`: the colour of the block light at the \
-                    camera-relative `position` (rgb) and how strongly it reaches it (a), as the material stage's.\n";
             out += "- `fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32)`, under `[entity] surface = true` \
                     only: what the post stage's `surface_at` reads for this point of an entity, as the material stage's \
                     (`data` the pack's own; the normal the triangle faces and 0, 0 unset). Its translucent entities store \
                     their frontmost point; the quads Horizon draws itself (beacon beams, End portals) store none.\n";
+            out += "- `fn entity_normal_map(uv: vec2<f32>) -> vec4<f32>`, `fn entity_specular_map(uv: vec2<f32>) -> vec4<f32>`: \
+                    the resource packs' LabPBR maps (`_n`, `_s`) beside the texture at `input.uv`, one texel, nearest, laid \
+                    out as `block_normal_map` and `block_specular_map` read terrain's; (0.5, 0.5, 1, 1) and (0, 0, 0, 0) where \
+                    the texture has none. Only in a pack whose files name one of them: its frame's group then binds the maps \
+                    at bindings 64 and 65, two more sampled textures in every stage.\n";
         }
         if kind != StageKind::Sky {
             out += "- `fn shadow_position(position: vec3<f32>) -> vec3<f32>`: where the camera-relative point `position` is\n  \
@@ -662,7 +718,9 @@ pub fn markdown() -> String {
             out += "A `[[post]]` entry with `output = \"<name>\"` writes a target of the pack's own, at its `scale` of the\n\
                     world's size (1, 0.5 or 0.25), instead of the next pass's `previous`; the prelude of every pass declares\n\
                     `var <name>: texture_2d<f32>` (group 3 from binding 32), which holds last frame's until written again (a\n\
-                    pass reads a blank one in place of the target it writes).\n\n";
+                    pass reads a blank one in place of the target it writes). A pass that reads its own last frame\n\
+                    (temporal accumulation) writes a `[[resource]]` with `keep = \"view\"` as its `output` instead and\n\
+                    reads `<name>_previous` (\"Kept resources\").\n\n";
             out += "With `post_opaque = true` at the manifest root, raster and compute `[[post]]` passes may also read:\n\n";
             out += &format!(
                 "- `opaque_depth` (binding {}), a `texture_depth_2d`: reversed depth before translucent terrain.\n\
@@ -673,6 +731,20 @@ pub fn markdown() -> String {
             out += "Both are at the world's render size. Use the pass's UV and the texture's dimensions when the pass runs\n\
                     at a different size. The engine captures them only when a stage reads them. `scene_color` and\n\
                     `scene_depth` still contain the scene after translucency.\n\n";
+            out += "A raster `[[post]]` pass with `deferred = true` runs where the world stops before translucent terrain\n\
+                    (Iris's `deferred` programs), for lighting, ambient occlusion or reflections on the opaque world that\n\
+                    water and glass then draw over. The deferred passes come first in `[[post]]`, are never all of it and\n\
+                    are never compute passes. Their `scene_color` and `scene_depth` are the sky and opaque world, the first\n\
+                    one's `previous` too; `scene_surface` holds what the material wrote with `set_surface`. They chain as\n\
+                    the other passes do, and the last of them, which has no `output` or `scale`, draws the world's\n\
+                    picture in their place; where it discards, the world stays as it was, which costs no write. The passes after read the world with translucent terrain drawn over it, and\n\
+                    `opaque_color` (`post_opaque`) is taken after the deferred passes, which don't declare it.\n\n\
+                    `when = \"<option>\"` on a `[[post]]` or `[[before_world]]` entry runs it only while that option is not 0 (a bool\n\
+                    on). While it is 0 the pass costs nothing: the chain goes on from the picture before it, and its `output`, if it\n\
+                    has one, keeps what it held (zeros). The last deferred pass and the last pass after them always run, since they\n\
+                    draw their picture. On a `[[resource]]` entry, `when` makes a texture 1×1 (zeros) while the option is 0, so a\n\
+                    feature that is off holds no video memory; the passes that bind it still can, and should only read it while the\n\
+                    option is on. The option needs no `override` if nothing else reads it.\n\n";
             out += &ray_tracing();
             out += &kept();
             out += &MOTION_NOTES.replace("{binding}", &MOTION_BINDING.to_string());

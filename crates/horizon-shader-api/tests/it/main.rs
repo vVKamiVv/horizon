@@ -3,6 +3,7 @@
 
 mod check;
 mod compute;
+mod deferred;
 mod entity_sky_reads;
 mod kept;
 mod material_reads;
@@ -14,3 +15,4 @@ mod ray_step;
 mod reference;
 mod schema;
 mod sdk;
+mod when;

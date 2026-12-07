@@ -48,10 +48,14 @@ wgsl_types! {
     u32 => "u32",
     i32 => "i32",
     [f32; 2] => "vec2<f32>",
+    [u32; 2] => "vec2<u32>",
     [f32; 3] => "vec3<f32>",
     [f32; 4] => "vec4<f32>",
+    [i32; 3] => "vec3<i32>",
+    [u32; 3] => "vec3<u32>",
     [[f32; 4]; 4] => "mat4x4<f32>",
     [[f32; 4]; 8] => "array<vec4<f32>, 8>",
+    [[f32; 4]; 16] => "array<vec4<f32>, 16>",
 }
 
 /// A uniform struct: the Rust type the renderer uploads, and its WGSL. `@pad` after a field
@@ -112,7 +116,8 @@ uniform! {
         sun_direction: [f32; 3],
         /// The time of day, 0..1: 0 sunrise, 0.25 noon, 0.5 sunset, 0.75 midnight.
         day_time: f32,
-        /// Unit vector toward the moon.
+        /// Unit vector toward the moon: Minecraft's, opposite the sun, or the pack's own on
+        /// `[sky] moon_period`.
         moon_direction: [f32; 3],
         /// Vanilla's GameTime: (game time % 24000 + partial tick) / 24000, 0..1.
         game_time: f32,
@@ -179,7 +184,7 @@ uniform! {
         water_plane: f32,
         /// 1 while the material stage's `reflection` holds this frame's water mirror, else 0.
         has_reflection: u32,
-        /// The size of `reflection`, in pixels: half the world's picture.
+        /// The size of `reflection`, in pixels: half the world's picture, its longer side at most 1920.
         reflection_resolution: [f32; 2],
         /// Eight values a native mod hands its own pack each frame (`native_shader_params`,
         /// docs/modding/src/how-to/native-mods.md): what they mean is that mod's, such as where and when
@@ -249,16 +254,26 @@ uniform! {
         fog_render: [f32; 2],
         /// The moon's phase, as Horizon draws the moon: 0 full, 1 waning gibbous, 2 third
         /// quarter, 3 waning crescent, 4 new, 5 waxing crescent, 6 first quarter, 7 waxing
-        /// gibbous. It moves on by one each day. Only a pack whose files name `moon_phase` has
-        /// this field.
+        /// gibbous. It moves on by one each day. Only a pack whose files name `moon_phase` or
+        /// `day_count` has this field.
         moon_phase: u32,
-        @pad padding: [u32; 1],
+        /// Whole days since the world began: its day time over 24000, as vanilla's day count (0
+        /// before day time 0). Only a pack whose files name `moon_phase` or `day_count` has this
+        /// field.
+        day_count: u32,
         /// Vanilla's light colour at full block and sky light (15 and 15) this frame, linear: what
         /// `MaterialInput.lightmap` and `EntityInput.lightmap` are where light is full. Its
-        /// brightest channel is 1 unless something dims all light (the Darkness effect, a
-        /// wither's bar). Only a pack whose files name `full_lightmap` has this field.
+        /// brightest channel is 1 unless a boss's bar darkens the world (a wither's). The
+        /// Darkness effect leaves it at 1: vanilla takes its pulse off the light and clamps, so
+        /// full light stays full; `darkness` has the pulse. Only a pack whose files name
+        /// `full_lightmap` or `darkness_factor` has this field.
         full_lightmap: [f32; 3],
-        @pad full_lightmap_padding: [u32; 1],
+        /// The Darkness effect's own strength, 0..1, without its pulse: it fades in and out with
+        /// the effect and holds while the effect lasts, as vanilla's fog does, times the Darkness
+        /// Effect accessibility option (Iris's `darknessFactor`; `darkness` is the pulse,
+        /// `darknessLightFactor`, which is 0 for half of each beat). Only a pack whose
+        /// files name `full_lightmap` or `darkness_factor` has this field.
+        darkness_factor: f32,
         /// This frame's sub-pixel offset of the world, added to clip `xy / w` (y up): the offset
         /// `projection` leaves out. Rebuilding a point from the depth subtracts it before
         /// `projection_inverse` (`vec4<f32>(ndc.xy - frame.jitter, depth, 1.0)`); projecting a
@@ -271,6 +286,123 @@ uniform! {
         /// (the first frame, after a pause or a reset) and while the world isn't jittered. Only a
         /// pack whose files name `jitter` or `previous_jitter` has this field.
         previous_jitter: [f32; 2],
+        /// The block the camera is in: `floor(camera_position)` as integers, exact at any
+        /// distance from the origin (Iris's `cameraPositionInt`). World-anchored noise takes
+        /// `camera_block` and `camera_fraction` apart (wrapping the block by the noise's period
+        /// first) instead of `camera_position`, whose float loses steps far out. Only a pack whose
+        /// files name one of the fields from `camera_block` to `first_person` has them.
+        camera_block: [i32; 3],
+        /// The dimension has sky light (the Overworld's, not the Nether's or the End's).
+        has_skylight: u32,
+        /// The camera's place in its block, 0..1 each (Iris's `cameraPositionFract`).
+        camera_fraction: [f32; 3],
+        /// The dimension has a bedrock ceiling (the Nether's).
+        has_ceiling: u32,
+        /// The nearest lightning bolt: `xyz` its foot, camera-relative, `w` 1 while there is
+        /// one, else all 0 (Iris's `lightningBoltPosition`).
+        lightning: [f32; 4],
+        /// Unit vector toward the End's sky flash, in world axes: the last flash's between
+        /// flashes, 0 outside the End.
+        end_flash_direction: [f32; 3],
+        /// The End's sky flash, 0..1 (Iris's `endFlashIntensity`); 0 outside the End.
+        end_flash: f32,
+        /// The dimension's lowest block y (Iris's `bedrockLevel`).
+        min_y: i32,
+        /// How many blocks tall the dimension is, from `min_y` (Iris's `heightLimit`).
+        world_height: i32,
+        /// How tall the dimension is for portals and chorus fruit (vanilla's `logical_height`).
+        logical_height: i32,
+        /// The cloud layer's y this frame: the environment's `visual/cloud_height` (Iris's
+        /// `cloudHeight`).
+        cloud_height: f32,
+        /// The dimension's ambient light, 0..1 (Iris's `ambientLight`: the Nether's is 0.1).
+        ambient_light: f32,
+        /// The `key` of the pack's first `[[dimensions]]` entry naming the dimension the camera
+        /// is in, 0 when none does.
+        dimension_key: u32,
+        /// The player's health over its maximum, 0..1 (Iris's `currentPlayerHealth`); -1 in
+        /// creative and spectator.
+        health: f32,
+        /// The player's food level over 20, 0..1 (Iris's `currentPlayerHunger`); -1 in creative and
+        /// spectator.
+        food: f32,
+        /// The player's air over 300 ticks, 0..1 (Iris's `currentPlayerAir`), 1 out of water; -1 in
+        /// creative and spectator.
+        air: f32,
+        /// The player's armour points over 50, 0..1 (Iris's `currentPlayerArmor`, whose maximum is
+        /// 50); -1 in creative and spectator.
+        armor: f32,
+        /// The player's maximum health in points, 20 without effects (Iris's `maxPlayerHealth`); -1
+        /// in creative and spectator.
+        max_health: f32,
+        /// The cave mood, 0..1: how close the next cave sound is (Iris's `playerMood`).
+        mood: f32,
+        /// The `id` of the pack's first `[[entity_materials]]` entry whose `items` name the item in
+        /// the main hand (`x`) and the off hand (`y`), 0 where none does or the hand is empty
+        /// (Iris's `heldItemId` and `heldItemId2`).
+        held_item: [u32; 2],
+        /// The light level the block items in the main (`x`) and off hand (`y`) give when
+        /// placed, 0..15 (Iris's `heldBlockLightValue` and `heldBlockLightValue2`).
+        held_light: [u32; 2],
+        /// The `key` of the pack's first `[[biomes]]` entry naming the biome at the camera, 0 when
+        /// none does or its chunk isn't loaded (Iris's `biome`, matched by name).
+        biome_key: u32,
+        /// 1 for the moments the player flashes red after a hit (Iris's `is_hurt`), else 0.
+        is_hurt: u32,
+        /// 1 while the player is on fire (Iris's `is_burning`).
+        is_burning: u32,
+        /// 1 while the player sneaks (Iris's `is_sneaking`).
+        is_sneaking: u32,
+        /// 1 while the player sprints (Iris's `is_sprinting`).
+        is_sprinting: u32,
+        /// 1 while the player swims (the swimming pose).
+        is_swimming: u32,
+        /// 1 while the player flies with an elytra (Iris's `isElytraFlying`).
+        is_gliding: u32,
+        /// 1 in spectator mode (Iris's `is_spectator`).
+        is_spectator: u32,
+        /// 1 while the player is invisible or a spectator (Iris's `is_invisible`).
+        is_invisible: u32,
+        /// 1 while the player rides something (Iris's `is_riding`).
+        is_riding: u32,
+        /// 1 while the player stands on the ground (Iris's `is_on_ground`).
+        is_on_ground: u32,
+        /// 1 with the Main Hand option on Right (Iris's `isRightHanded`).
+        right_handed: u32,
+        /// 1 in the first-person view, 0 in either third-person one (Iris's `firstPersonCamera`).
+        first_person: u32,
+        /// How many of `dynamic_lights` hold a light this frame, 0..16.
+        dynamic_light_count: u32,
+        @pad world_padding: [u32; 2],
+        /// The light sources nearest the camera that move with what carries them, nearest first:
+        /// a light-giving item held by the player or a mob, or dropped; an entity on fire (as
+        /// Horizon Extras' Dynamic Lights finds them, whether that option is on or not). `xyz` camera-relative, at the carrier's chest (an
+        /// item: just above it), `w` the block light it gives, 1..15 (a block item's as placed,
+        /// 15 on fire). Up to 16 within 96 blocks; entries from `dynamic_light_count` on are 0. A
+        /// pack lights by them as by block light: `level - distance` in blocks, and the light
+        /// engine never sees them, so they reach through walls.
+        dynamic_lights: [[f32; 4]; 16],
+        /// Today's date on the player's computer: year, month 1..12, day 1..31 (Iris's
+        /// `currentDate`).
+        date: [u32; 3],
+        /// The `id` of the pack's `[[materials]]` entry for the block the crosshair is on, as
+        /// the material stage reads it for that block's particle sprite (its `particle` texture,
+        /// else its first face); 0 where none names it or the crosshair is on no block (Iris's
+        /// `currentSelectedBlockId`).
+        selected_block_material: u32,
+        /// The time of day on the player's computer: hour 0..23, minute, second (Iris's
+        /// `currentTime`).
+        clock: [u32; 3],
+        /// The boss bar at the top of the screen: 0 none, 1 the Ender Dragon's, 2 the Wither's,
+        /// 3 a raid's, 4 any other (Iris's `bossBattle` tells these apart too).
+        boss_battle: u32,
+        /// The block the crosshair is on, within reach: `xyz` its lowest corner, camera-relative,
+        /// `w` 1; all 0 while it is on no block (Iris's `currentSelectedBlockPos`).
+        selected_block: [f32; 4],
+        /// The `id` of the pack's first `[[entity_materials]]` entry naming the entity type the
+        /// player rides (a boat, a minecart, a horse...), 0 where none does or it rides nothing.
+        vehicle: u32,
+        @pad selection_padding: [u32; 3],
     }
 }
 
@@ -283,27 +415,33 @@ impl Frame {
     /// `luminance`, so a pack without `[[resource]]` declares a prefix and no other field moves.
     pub const KEPT_FIELDS: std::ops::Range<usize> = 56..59;
 
-    /// Where `moon_phase` is among the fields: the last, in what was padding at the end, so the
-    /// uploaded struct keeps its size and no field moves.
-    pub const MOON_FIELDS: std::ops::Range<usize> = 61..62;
+    /// Where `moon_phase` and `day_count` are among the fields: the last, in what was padding at the
+    /// end, so the uploaded struct keeps its size and no field moves.
+    pub const MOON_FIELDS: std::ops::Range<usize> = 61..63;
 
-    /// Where `full_lightmap` is among the fields: the last, on 16 bytes of its own after the
-    /// struct it had before, so no other field moves.
-    pub const FULL_LIGHTMAP_FIELDS: std::ops::Range<usize> = 62..63;
+    /// Where `full_lightmap` and `darkness_factor` are among the fields: the last, on 16 bytes of
+    /// their own after the struct they had before, so no other field moves.
+    pub const FULL_LIGHTMAP_FIELDS: std::ops::Range<usize> = 63..65;
 
     /// Where `jitter` and `previous_jitter` are among the fields: the last, on 16 bytes of their
     /// own after `full_lightmap`'s, so no other field moves.
-    pub const JITTER_FIELDS: std::ops::Range<usize> = 63..65;
+    pub const JITTER_FIELDS: std::ops::Range<usize> = 65..67;
+
+    /// The world's and the player's fields, from `camera_block` to `first_person`: the last, on
+    /// 192 bytes of their own after the jitter's, so no other field moves.
+    pub const WORLD_FIELDS: std::ops::Range<usize> = 67..109;
 
     /// The fields the prelude declares, by index, for a pack that asks for the scene
     /// (`[ray_tracing]`) or not, keeps resources (`[[resource]]`) or not, and whose files name
-    /// `moon_phase` or not, `full_lightmap` or not, and the jitter's (`JITTER_FIELDS`) or not.
+    /// `moon_phase` or not, `full_lightmap` or not, the jitter's (`JITTER_FIELDS`) or not, and the
+    /// world's (`WORLD_FIELDS`) or not.
     fn declared_at(
         ray_tracing: bool,
         kept: bool,
         moon_phase: bool,
         full_lightmap: bool,
         jitter: bool,
+        world: bool,
     ) -> Vec<usize> {
         let skipped = |i: usize| {
             (!ray_tracing && Self::RAY_FIELDS.contains(&i))
@@ -311,6 +449,7 @@ impl Frame {
                 || (!moon_phase && Self::MOON_FIELDS.contains(&i))
                 || (!full_lightmap && Self::FULL_LIGHTMAP_FIELDS.contains(&i))
                 || (!jitter && Self::JITTER_FIELDS.contains(&i))
+                || (!world && Self::WORLD_FIELDS.contains(&i))
         };
         (0..Self::WGSL.fields.len())
             .filter(|&i| !skipped(i))
@@ -324,8 +463,9 @@ impl Frame {
         moon_phase: bool,
         full_lightmap: bool,
         jitter: bool,
+        world: bool,
     ) -> Vec<Field> {
-        let at = Self::declared_at(ray_tracing, kept, moon_phase, full_lightmap, jitter);
+        let at = Self::declared_at(ray_tracing, kept, moon_phase, full_lightmap, jitter, world);
         let at = at.into_iter();
         at.map(|i| Self::WGSL.fields[i]).collect()
     }
@@ -334,16 +474,18 @@ impl Frame {
     /// by bytes WGSL's layout wouldn't leave (a removed field's, or the epochs' without
     /// `[[resource]]`, or `full_lightmap`'s without it) keeps them (`@size`). Without the jitter's
     /// fields the struct ends where it did before them, 16 bytes short of the uploaded one, and
-    /// without `full_lightmap` too, 32 bytes short.
+    /// without `full_lightmap` too, 32 bytes short; without the world's fields it ends before them
+    /// (192 bytes short of the uploaded one, more without the others).
     pub fn declared_wgsl(
         ray_tracing: bool,
         kept: bool,
         moon_phase: bool,
         full_lightmap: bool,
         jitter: bool,
+        world: bool,
     ) -> String {
         let mut out = format!("struct {} {{\n", Self::WGSL.name);
-        let at = Self::declared_at(ray_tracing, kept, moon_phase, full_lightmap, jitter);
+        let at = Self::declared_at(ray_tracing, kept, moon_phase, full_lightmap, jitter, world);
         for (n, &i) in at.iter().enumerate() {
             let f = Self::WGSL.fields[i];
             out += "    ";
@@ -365,11 +507,12 @@ impl Frame {
 fn layout(ty: &str) -> (usize, usize) {
     match ty {
         "f32" | "u32" | "i32" => (4, 4),
-        "vec2<f32>" => (8, 8),
-        "vec3<f32>" => (12, 16),
+        "vec2<f32>" | "vec2<u32>" => (8, 8),
+        "vec3<f32>" | "vec3<i32>" | "vec3<u32>" => (12, 16),
         "vec4<f32>" => (16, 16),
         "mat4x4<f32>" => (64, 16),
         "array<vec4<f32>, 8>" => (128, 16),
+        "array<vec4<f32>, 16>" => (256, 16),
         _ => panic!("no layout for {ty}"),
     }
 }
@@ -457,7 +600,7 @@ pub const ENTITY_INPUT: Struct = Struct {
         position: "vec3<f32>" = "The point, camera-relative, in blocks.",
         full_light: "bool" = "The surface's light is full, block and sky light both 15 as the vertices carry them (before dynamic light): so are the layers vanilla draws at full brightness (spider and enderman eyes, the warden's glow), and any surface standing in full block and sky light (a blaze in daylight). There `lightmap` is full light; `shade` stays vanilla's, which shades the warden's glow and not the eyes. Ender chests and other block entities have no terrain `emission`.",
         normal: "vec3<f32>" = "The surface's geometric normal, a unit vector in world axes, facing the camera, from the position's screen derivatives (as `MaterialInput.normal`, without its snap to the axes).",
-        kind: "u32" = "What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped or framed item, 3 reserved for the first-person hand, 4 a particle.",
+        kind: "u32" = "What is drawn: 0 an entity (mobs, players, armour, vehicles), 1 a block entity (chests, banners, bells, shulker boxes), 2 a dropped, framed or displayed item, 3 the first-person hand and what it holds (drawn last in the world, before the post stages, whose depth reads it as within a tenth of a block), 4 a particle, 5 a glow added onto the picture (a resource pack's glowing particles, the ender dragon's eyes, without depth writes; the dragon's death rays, which write depth).",
         colored_light: "vec3<f32>" = "As `MaterialInput.colored_light`: the frame's coloured lights at this point, 0..1; 0 where none reaches.",
         translucent: "bool" = "Drawn with blending.",
         light: "vec2<f32>" = "Block and sky light, 0..1.",
@@ -487,6 +630,20 @@ pub const DISPLACEMENT_INPUT: Struct = Struct {
         uv: "vec2<f32>" = "The texture coordinate inside the block's sprite (as `MaterialInput.uv`).",
         material: "u32" = "The `[[materials]]` id of the block texture (0 when none matches).",
         height: "f32" = "A LabPBR height, 0..1 (1 the top of the relief): the normal map's alpha here, or the texture's average height (what the face's edges are pinned to).",
+    },
+};
+
+/// `[shadow] stage`'s input: one texel of what casts into the shadow map.
+pub const SHADOW_INPUT: Struct = Struct {
+    name: "ShadowInput",
+    doc: "One texel of what casts into the shadow map, for `fn shadow(input: ShadowInput) -> vec4<f32>` (`[shadow] stage = true`), which returns what `shadow_data0` holds there, or `discard`s to let the light through.",
+    fields: fields! {
+        position: "vec3<f32>" = "The point, camera-relative, in blocks.",
+        normal: "vec3<f32>" = "The surface's normal, a unit vector in world axes, on the light's side of it.",
+        color: "vec4<f32>" = "The texture's colour times the tint (linear; for terrain the biome tint and a model's colour, for an entity its vertex colour); alpha the texture's.",
+        light: "vec2<f32>" = "Block and sky light, 0..1; 0, 0 for an entity.",
+        material: "u32" = "The `[[materials]]` id of the block texture (0 where none matches, and for an entity).",
+        kind: "u32" = "0 solid terrain, 1 translucent terrain (stained glass, ice), 2 a fluid (water, lava), 3 an entity.",
     },
 };
 
@@ -581,7 +738,7 @@ pub const SHADED_TINT: Field = Field {
 
 /// `input` with `SHADED_TINT` last where `shaded`.
 pub fn shaded(input: &Struct, shaded: bool) -> String {
-    declared(input, false, false, shaded)
+    declared(input, false, false, false, shaded)
 }
 
 /// `lit_tint`, in `MaterialInput` after its light-source fields and before `shaded_tint`, in a
@@ -631,14 +788,32 @@ pub fn light_source(input: &Struct) -> &'static [Field] {
     }
 }
 
-/// `input` with its `light_source` fields where `light_source`, `LIT_TINT` where `lit` (only
-/// `MaterialInput` has it), then `SHADED_TINT` where `shaded`.
-pub fn declared(input: &Struct, light_source: bool, lit: bool, shaded: bool) -> String {
+/// What a pack whose files name `entity_material` has in `EntityInput` after its own fields,
+/// before the light source's.
+pub const ENTITY_MATERIAL: Field = Field {
+    name: "entity_material",
+    ty: "u32",
+    doc: "Only in a pack whose files name `entity_material`: the `id` of the pack's first `[[entity_materials]]` entry naming what is drawn (an entity by its type, a block entity by its block, an item by its id, also in the first-person hand), 1..65535; 0 where none does, and for the arm and particles.",
+};
+
+/// `input` with `ENTITY_MATERIAL` where `entity_material` (only `EntityInput` has it), its
+/// `light_source` fields where `light_source`, `LIT_TINT` where `lit` (only `MaterialInput` has
+/// it), then `SHADED_TINT` where `shaded`.
+pub fn declared(
+    input: &Struct,
+    entity_material: bool,
+    light_source: bool,
+    lit: bool,
+    shaded: bool,
+) -> String {
     let mut out = input.wgsl();
     out.truncate(out.len() - 2);
+    let entity = input.name == ENTITY_INPUT.name;
+    let material = (entity_material && entity).then_some(&ENTITY_MATERIAL);
     let more = (self::light_source(input).iter()).filter(|_| light_source);
     let lit = (lit && input.name == MATERIAL_INPUT.name).then_some(&LIT_TINT);
-    for f in more.chain(lit).chain(shaded.then_some(&SHADED_TINT)) {
+    let shaded = shaded.then_some(&SHADED_TINT);
+    for f in material.into_iter().chain(more).chain(lit).chain(shaded) {
         out += &format!("    {}: {},\n", f.name, f.ty);
     }
     out + "}\n"
@@ -662,27 +837,37 @@ mod tests {
     #[test]
     fn frame_fields_carry_their_docs() {
         let wgsl = Frame::WGSL;
-        assert_eq!(wgsl.fields.len(), 65);
+        assert_eq!(wgsl.fields.len(), 109);
         assert!(wgsl.fields.iter().all(|f| !f.doc.trim().is_empty()));
         // `luminance` is a `vec3`, on the next 16 bytes, the epochs after it, then the fog's
-        // two pairs and the moon's phase, to the end of the next 16; the full light's colour on
-        // the 16 after them, and the two jitters on the 16 after that.
+        // two pairs, the moon's phase and the day count, to the end of the next 16; the full light's colour on
+        // the 16 after them, and the two jitters on the 16 after that, then the world's and the player's 192,
+        // the dynamic lights' count in what was their padding and the 16 lights after it.
         let size = std::mem::size_of::<Frame>();
-        assert_eq!(size, 864);
+        assert_eq!(size, 1376);
         assert_eq!(
             Frame::OFFSETS[55..],
-            [784, 796, 800, 804, 808, 816, 824, 832, 848, 856]
+            [
+                784, 796, 800, 804, 808, 816, 824, 828, 832, 844, 848, 856, // to the jitters
+                864, 876, 880, 892, 896, 912, 924, 928, 932, 936, 940, 944,
+                948, // the world's
+                952, 956, 960, 964, 968, 972, 976, 984, 992, 996, 1000, 1004, 1008, 1012, 1016,
+                1020, 1024, 1028, 1032, 1036, 1040, // the player's
+                1044, 1056, // the dynamic lights
+                1312, 1324, 1328, 1340, 1344,
+                1360, // the date, clock, boss, selection and vehicle
+            ]
         );
         // The scene's two fields are only a `[ray_tracing]` pack's, the epochs only a
         // `[[resource]]` pack's; the fog's every pack's; the moon's phase, last, only a pack's
         // that names it.
         let names = |s: Vec<Field>| s.iter().map(|f| f.name).collect::<Vec<_>>();
-        let traced = names(Frame::declared(true, false, false, false, false));
+        let traced = names(Frame::declared(true, false, false, false, false, false));
         assert_eq!(
             traced[Frame::RAY_FIELDS],
             ["has_ray_tracing", "ray_distance"]
         );
-        let untraced = names(Frame::declared(false, false, false, false, false));
+        let untraced = names(Frame::declared(false, false, false, false, false, false));
         assert_eq!(untraced.len(), 56);
         assert!(!untraced.iter().any(|n| n.contains("ray")));
         assert!(
@@ -693,23 +878,89 @@ mod tests {
         let epochs = ["view_epoch", "world_epoch", "reset_reasons"];
         let fog = ["fog_environment", "fog_render"];
         for ray_tracing in [false, true] {
-            let kept = names(Frame::declared(ray_tracing, true, false, false, false));
+            let kept = names(Frame::declared(
+                ray_tracing,
+                true,
+                false,
+                false,
+                false,
+                false,
+            ));
             assert_eq!(kept[kept.len() - 5..kept.len() - 2], epochs);
-            let plain = names(Frame::declared(ray_tracing, false, false, false, false));
+            let plain = names(Frame::declared(
+                ray_tracing,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ));
             assert_eq!(plain[plain.len() - 3..], ["luminance", fog[0], fog[1]]);
-            let mooned = names(Frame::declared(ray_tracing, false, true, false, false));
-            assert_eq!(mooned[mooned.len() - 3..], [fog[0], fog[1], "moon_phase"]);
-            let full = names(Frame::declared(ray_tracing, false, false, true, false));
-            assert_eq!(full[full.len() - 3..], [fog[0], fog[1], "full_lightmap"]);
-            let jittered = names(Frame::declared(ray_tracing, false, false, false, true));
+            let mooned = names(Frame::declared(
+                ray_tracing,
+                false,
+                true,
+                false,
+                false,
+                false,
+            ));
+            assert_eq!(
+                mooned[mooned.len() - 3..],
+                [fog[1], "moon_phase", "day_count"]
+            );
+            let full = names(Frame::declared(
+                ray_tracing,
+                false,
+                false,
+                true,
+                false,
+                false,
+            ));
+            assert_eq!(
+                full[full.len() - 3..],
+                [fog[1], "full_lightmap", "darkness_factor"]
+            );
+            let jittered = names(Frame::declared(
+                ray_tracing,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ));
             assert_eq!(
                 jittered[jittered.len() - 3..],
                 [fog[1], "jitter", "previous_jitter"]
             );
+            let world = names(Frame::declared(
+                ray_tracing,
+                false,
+                false,
+                false,
+                false,
+                true,
+            ));
+            assert_eq!(
+                world[world.len() - 43..world.len() - 41],
+                [fog[1], "camera_block"]
+            );
+            assert_eq!(
+                world[world.len() - 8..],
+                [
+                    "dynamic_light_count",
+                    "dynamic_lights",
+                    "date",
+                    "selected_block_material",
+                    "clock",
+                    "boss_battle",
+                    "selected_block",
+                    "vehicle"
+                ]
+            );
         }
         assert_eq!(
             names(Frame::WGSL.fields.to_vec())[Frame::FULL_LIGHTMAP_FIELDS],
-            ["full_lightmap"]
+            ["full_lightmap", "darkness_factor"]
         );
         assert_eq!(
             names(Frame::WGSL.fields.to_vec())[Frame::KEPT_FIELDS],
@@ -717,7 +968,7 @@ mod tests {
         );
         assert_eq!(
             names(Frame::WGSL.fields.to_vec())[Frame::MOON_FIELDS],
-            ["moon_phase"]
+            ["moon_phase", "day_count"]
         );
         assert!(wgsl.wgsl().contains(
             "    camera_position: vec3<f32>,

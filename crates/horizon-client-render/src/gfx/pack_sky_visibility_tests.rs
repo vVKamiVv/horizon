@@ -327,6 +327,7 @@ fn frame<'a>(
         weather_time: crate::weather::Time::new(0, 0.0),
         dynamic_lights: Default::default(),
         colored_lights: Default::default(),
+        dynamic_light_grid: None,
         emissive_layers: Default::default(),
         clouds: Default::default(),
         lightning: Default::default(),

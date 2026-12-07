@@ -32,6 +32,7 @@ fn every_shape() -> Kept {
         name: format!("r{i}"),
         shape,
         keep: Keep::View,
+        when: None,
     });
     Kept {
         resources: resources.collect(),
@@ -703,6 +704,32 @@ fn post_view_direction_ignores_bob_translation_and_keeps_view_rotation() {
         }
     }
     eprintln!("post ray direction and legacy near-point control pixels checked");
+}
+
+/// HORIZON-ISSUES #26: a chain whose targets find no video memory at a new size drops them and
+/// its groups, so no later frame binds a group left invalid; the next frame makes them again.
+#[test]
+fn a_chain_without_room_for_its_targets_makes_them_again_next_frame() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let frame = Chain::frame(&device, &queue);
+    let two = "fn post(input: PostInput) -> vec4<f32> { return vec4<f32>(0.5, 0.25, 1.0, 1.0); }\n";
+    let post = Chain::post(
+        &device,
+        &frame,
+        "[[post]]\nfile = \"a.wgsl\"\n[[post]]\nfile = \"b.wgsl\"\n",
+        &[("a.wgsl", two), ("b.wgsl", two)],
+    );
+    let mut chain = Chain::new(&device, frame, post);
+    let drawn = chain.run(&device, &queue, [4, 4]);
+    crate::gfx::frame_targets::NO_ROOM.set(1);
+    chain.run(&device, &queue, [2, 2]);
+    let p = &chain.post;
+    assert!(p.groups.is_none() && p.targets.is_none() && p.display.scene.is_none());
+    crate::gfx::frame_targets::begin_frame();
+    assert_eq!(chain.run(&device, &queue, [2, 2]), drawn);
+    assert!(chain.post.groups.is_some());
 }
 
 /// A pass writing `hist` (R-relative, adding a quarter to last frame's), one writing the
@@ -1683,4 +1710,74 @@ fn a_timed_frame_times_each_compute_pass_under_its_name() {
     for name in ["World sum", "Chain sum"] {
         assert!(names.iter().any(|n| n == name), "{name} not in {names:?}");
     }
+}
+
+/// A timed frame times the deferred passes under their names too, though they draw while the
+/// world pass holds the pack shared: `prepare_deferred` takes their stamps before it.
+#[test]
+fn a_timed_frame_times_the_deferred_passes() {
+    use crate::gfx::pack_timing::PassTiming;
+    let _gpu = crate::gfx::test_gpu::lock();
+    let instance = crate::gfx::test_gpu::instance();
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        eprintln!("no timestamps on {:?}: skipped", adapter.get_info().backend);
+        return;
+    }
+    let desc = wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::TIMESTAMP_QUERY,
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
+    let manifest = "[[post]]
+file = \"d.wgsl\"
+name = \"Deferred tint\"
+deferred = true
+                    [[post]]
+file = \"l.wgsl\"
+name = \"Last\"
+";
+    let pass = "fn post(input: PostInput) -> vec4<f32> { return input.color * 0.5; }
+";
+    let files = [("d.wgsl", pass), ("l.wgsl", pass)];
+    let frame = Chain::frame(&device, &queue);
+    let mut post = Chain::post(&device, &frame, manifest, &files);
+    let screen = Screen::new(&device);
+    let mut timing = PassTiming::new(&device, &queue).unwrap();
+    let size = [4, 4];
+    for _ in 0..6 {
+        timing.begin(&device, &queue);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let world = (&screen.color, &screen.depth, &frame.surface_view);
+        let timed = Some(&mut timing);
+        assert!(post.prepare_deferred(&device, &mut encoder, world, size, size, size, None, timed));
+        post.run_deferred(&device, &mut encoder, &screen.color, size, Some(&timing));
+        let view = screen.screen.create_view(&Default::default());
+        post.run(
+            &device,
+            &mut encoder,
+            world,
+            &view,
+            size,
+            Some(&mut timing),
+            None,
+        );
+        queue.submit([encoder.finish()]);
+        timing.submitted(&queue);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+    let medians = timing.medians();
+    let names: Vec<_> = medians.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names.iter().filter(|n| **n == "Deferred tint").count(),
+        1,
+        "{names:?}"
+    );
+    assert!(names.contains(&"Last"), "{names:?}");
+    assert!(
+        medians.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0),
+        "{medians:?}"
+    );
 }

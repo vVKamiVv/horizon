@@ -149,9 +149,192 @@ pub fn level_at(pos: [f32; 3], lights: &[[f32; 4]]) -> f32 {
     })
 }
 
+/// Cells along each side of the dynamic lights' grid for a Horizon pack (`[frame] dynamic_lights`,
+/// the prelude's `dynamic_light`): one block each, centred on the camera's block.
+pub const GRID: i32 = 64;
+
+/// A dynamic light for `fill_grid`: the block it is in, its level and its `[[lights]]` colour as
+/// the pack wrote it (zeros for none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridSource {
+    pub at: [i32; 3],
+    pub level: u8,
+    pub color: [f32; 3],
+}
+
+/// The dynamic lights' grid with its lowest corner at `origin`, RGBA8, x fastest, then y, then
+/// z: each light spreads as block light does, its level falling by `dampening` of each block it
+/// enters (at least 1), so walls stop it; a cell keeps the light brightest there by the inverse
+/// square of the blocks it came (its level at the source over 1 + half their square): in rgb
+/// its colour scaled to a brightest channel of 1, times its level at the source over 15 (zeros for
+/// a light without one), in a its level here over 15, so how far it came is the two levels apart.
+/// A light outside the grid lights none of it. `dampening` is the light a block takes, 0 (air) to
+/// 15 (a solid block).
+pub fn fill_grid(
+    sources: &[GridSource],
+    origin: [i32; 3],
+    dampening: impl Fn([i32; 3]) -> u8,
+    out: &mut Vec<u8>,
+) {
+    let n = GRID as usize;
+    out.clear();
+    out.resize(n * n * n * 4, 0);
+    let index = |p: [i32; 3]| {
+        let l = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+        l.iter()
+            .all(|v| (0..GRID).contains(v))
+            .then(|| (l[0] + l[1] * GRID + l[2] * GRID * GRID) as usize)
+    };
+    const SIDES: [[i32; 3]; 6] = [
+        [1, 0, 0],
+        [-1, 0, 0],
+        [0, 1, 0],
+        [0, -1, 0],
+        [0, 0, 1],
+        [0, 0, -1],
+    ];
+    // Each light spreads on its own (`levels`, the cells it reached in `reached`), then each cell
+    // it reached keeps it where it outshines the light there: by its level at the source over
+    // 1 + half the square of the blocks it came, so a near weak light beats a far strong one
+    // and two lights meet where they are equally bright, without a seam.
+    let bright = |source: u8, here: u8| {
+        let came = f32::from(source - here);
+        f32::from(source) / (1.0 + came * came * 0.5)
+    };
+    let mut levels = vec![0u8; n * n * n];
+    let mut owner = vec![0u8; n * n * n]; // the source level of the light each cell keeps
+    let mut reached = Vec::new();
+    let mut lit = Vec::new(); // every cell a light reaches
+    let mut queue = std::collections::VecDeque::new();
+    for s in sources {
+        let Some(start) = index(s.at) else { continue };
+        let source = s.level.min(15);
+        if source == 0 {
+            continue;
+        }
+        levels[start] = source;
+        reached.push(start);
+        queue.push_back((s.at, source));
+        while let Some((p, level)) = queue.pop_front() {
+            for d in SIDES {
+                let q = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+                let Some(i) = index(q) else { continue };
+                let next = level.saturating_sub(dampening(q).max(1));
+                if next > levels[i] {
+                    if levels[i] == 0 {
+                        reached.push(i);
+                    }
+                    levels[i] = next;
+                    queue.push_back((q, next));
+                }
+            }
+        }
+        let top = s.color.into_iter().fold(0.0f32, f32::max);
+        let scale = if top > 0.0 {
+            f32::from(source) / 15.0 / top
+        } else {
+            0.0
+        };
+        let rgb = s
+            .color
+            .map(|c| (c * scale * 255.0).round().clamp(0.0, 255.0) as u8);
+        for &i in &reached {
+            let here = std::mem::take(&mut levels[i]);
+            let kept = out[i * 4 + 3] / 17;
+            if kept == 0 || bright(source, here) > bright(owner[i], kept) {
+                if kept == 0 {
+                    lit.push(i);
+                }
+                out[i * 4..i * 4 + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], here * 17]);
+                owner[i] = source;
+            }
+        }
+        reached.clear();
+    }
+    // The cells round a lit one that no light reaches (walls, past the light's end) take its
+    // colour at level 0: filtered against them the light dims to nothing, where against zeros
+    // its colour would shrink with it and read as a light that came fewer blocks.
+    let side = GRID as usize;
+    for &i in &lit {
+        let at = [i % side, i / side % side, i / (side * side)].map(|v| v as i32);
+        for d in 0..27 {
+            let q = [at[0] + d % 3 - 1, at[1] + d / 3 % 3 - 1, at[2] + d / 9 - 1];
+            if !q.iter().all(|v| (0..GRID).contains(v)) {
+                continue;
+            }
+            let j = (q[0] + q[1] * GRID + q[2] * GRID * GRID) as usize;
+            if out[j * 4..j * 4 + 4] == [0; 4] {
+                let rgb = [out[i * 4], out[i * 4 + 1], out[i * 4 + 2]];
+                out[j * 4..j * 4 + 3].copy_from_slice(&rgb);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A light spreads a level less a block through air, a wall stops it, the light that
+    /// reaches a cell strongest gives it its colour, and a light outside the grid lights none.
+    #[test]
+    fn the_grid_spreads_each_light_as_block_light_and_walls_stop_it() {
+        let origin = [-32, -32, -32];
+        let at = |out: &[u8], p: [i32; 3]| {
+            let i = ((p[0] + 32) + (p[1] + 32) * GRID + (p[2] + 32) * GRID * GRID) as usize * 4;
+            [out[i], out[i + 1], out[i + 2], out[i + 3] / 17]
+        };
+        // A wall of solid blocks at x = 3.
+        let wall = |p: [i32; 3]| if p[0] == 3 { 15 } else { 0 };
+        let torch = GridSource {
+            at: [0, 0, 0],
+            level: 14,
+            color: [2.0, 1.0, 0.0],
+        };
+        let mut out = Vec::new();
+        fill_grid(&[torch], origin, wall, &mut out);
+        // Orange, scaled to 14 / 15.
+        assert_eq!(at(&out, [0, 0, 0]), [238, 119, 0, 14]);
+        assert_eq!(at(&out, [2, 0, 0])[3], 12);
+        assert_eq!(at(&out, [0, 5, 0])[3], 9);
+        assert_eq!(
+            at(&out, [3, 0, 0]),
+            [238, 119, 0, 0],
+            "the wall, in the light's colour"
+        );
+        // The wall spans the grid: nothing goes round it.
+        assert_eq!(at(&out, [4, 0, 0])[3], 0);
+        assert_eq!(at(&out, [-14, 0, 0])[3], 0);
+        let soul = GridSource {
+            at: [-6, 0, 0],
+            level: 10,
+            color: [0.0, 0.0, 4.0],
+        };
+        fill_grid(&[torch, soul], origin, wall, &mut out);
+        assert_eq!(
+            at(&out, [-7, 0, 0]),
+            [0, 0, 170, 9],
+            "the soul light is stronger there"
+        );
+        assert_eq!(at(&out, [-2, 0, 0]), [238, 119, 0, 12]);
+        // A weak light 3 blocks off outshines the torch next to it, though the torch's level
+        // there is higher (10 against 6): 7 / 1.5 against 14 / 9.
+        let weak = GridSource {
+            at: [-3, 0, 0],
+            level: 7,
+            color: [1.0, 0.0, 0.0],
+        };
+        fill_grid(&[torch, weak], origin, wall, &mut out);
+        assert_eq!(at(&out, [-4, 0, 0]), [119, 0, 0, 6]);
+        assert_eq!(at(&out, [1, 0, 0]), [238, 119, 0, 13]);
+        let far = GridSource {
+            at: [40, 0, 0],
+            level: 15,
+            color: [1.0; 3],
+        };
+        fill_grid(&[far], origin, |_| 0, &mut out);
+        assert!(out.iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn items_shine_as_their_blocks() {

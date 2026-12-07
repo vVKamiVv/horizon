@@ -13,8 +13,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-/// Timestamp pairs per frame at most: a pass, a part or an encoder span takes one.
-const CAPACITY: u32 = 128;
+/// Timestamp pairs per frame at most: a pass, a part or an encoder span takes one. Room for a
+/// pack's 200 post passes at most (`MAX_POST_PASSES` deferred and as many after) with Horizon's
+/// own; past it a pass goes untimed.
+const CAPACITY: u32 = 320;
 const TIMESTAMP_BYTES: u64 = CAPACITY as u64 * 16;
 const _: () = assert!(TIMESTAMP_BYTES.is_multiple_of(wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT));
 /// Pipeline statistics queries per frame at most: a counted pass or a segment of one takes one.
@@ -177,6 +179,13 @@ struct Entry {
     parent: Option<usize>,
     /// Timestamp pair (queries `2s` and `2s + 1`); none for a parent made of separate passes.
     stamp: Option<u32>,
+}
+
+/// Stamps `PassTiming::reserve` took: a mark's, then one for each pass (none past the frame's
+/// room).
+pub struct Reserved {
+    pub mark: u32,
+    pub passes: Vec<Option<u32>>,
 }
 
 /// A closure that records one part of a compute pass.
@@ -352,6 +361,14 @@ impl PassTiming {
         self.keep_frames = on;
     }
 
+    /// Forgets every pass's times, so the medians hold only what runs from now on: a pass that
+    /// stopped running (vanilla's after a pack loaded) kept its last window for good.
+    pub fn clear_samples(&mut self) {
+        self.samples.clear();
+        self.part_samples.clear();
+        self.counter_samples.clear();
+    }
+
     /// The frames timed since the last call, oldest first.
     pub fn take_frames(&mut self) -> Vec<TimedFrame> {
         self.frames.drain(..).collect()
@@ -506,19 +523,48 @@ impl PassTiming {
         encoder: &mut wgpu::CommandEncoder,
         (target, format): super::timing::Target,
     ) {
-        if self.marker.as_ref().is_none_or(|(f, _)| *f != format) {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("Shader pack timing mark"),
-                source: wgpu::ShaderSource::Wgsl(super::timing::MARKER.into()),
-            });
-            let pipeline = super::timing::end_pipeline(device, &module, format);
-            self.marker = Some((format, pipeline));
-        }
+        self.make_marker(device, format);
         // An unnamed pass: its end counts, it is never listed.
-        let Some(i) = self.push("") else {
+        if let Some(i) = self.push("") {
+            self.draw_mark(encoder, target, i);
+        }
+    }
+
+    /// For passes recorded where the timing can't be lent mutably (a pack's deferred passes,
+    /// inside the world pass, which holds the pack shared): in a timed frame, the stamps of a
+    /// `mark` on targets of `format` and of a pass for each of `names`, taken now in the order
+    /// they will run. `draw_mark` and `stamped` write them.
+    pub fn reserve(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        names: &[&str],
+    ) -> Option<Reserved> {
+        if !self.recording() {
+            return None;
+        }
+        self.make_marker(device, format);
+        let mark = self.push("")?;
+        let passes = names.iter().map(|name| self.push(name)).collect();
+        Some(Reserved { mark, passes })
+    }
+
+    /// Timestamp writes for a pass whose stamp `reserve` took.
+    pub fn stamped(&self, stamp: u32) -> wgpu::RenderPassTimestampWrites<'_> {
+        stamps(&self.queries, stamp)
+    }
+
+    /// `mark`'s pass onto `target` with the stamp `stamp` (`mark`'s own, or `reserve`'s), whose
+    /// marker `make_marker` made for the target's format.
+    pub fn draw_mark(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        stamp: u32,
+    ) {
+        let Some((_, pipeline)) = self.marker.as_ref() else {
             return;
         };
-        let (_, pipeline) = self.marker.as_ref().expect("made above");
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Shader pack timing mark"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -530,12 +576,24 @@ impl PassTiming {
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            timestamp_writes: Some(stamps(&self.queries, i)),
+            timestamp_writes: Some(stamps(&self.queries, stamp)),
             ..Default::default()
         });
         pass.set_pipeline(pipeline);
         pass.set_scissor_rect(0, 0, 1, 1);
         pass.draw(0..3, 0..1);
+    }
+
+    /// `mark`'s pipeline for targets of `format`.
+    fn make_marker(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.marker.as_ref().is_none_or(|(f, _)| *f != format) {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Shader pack timing mark"),
+                source: wgpu::ShaderSource::Wgsl(super::timing::MARKER.into()),
+            });
+            let pipeline = super::timing::end_pipeline(device, &module, format);
+            self.marker = Some((format, pipeline));
+        }
     }
 
     /// After the frame is submitted.

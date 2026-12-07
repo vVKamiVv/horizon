@@ -20,7 +20,7 @@ use horizon_shader_api::{Manifest, Pack, Primaries, check};
 
 use super::Game;
 
-const LOOK_EVERY: Duration = Duration::from_millis(500);
+pub(super) const LOOK_EVERY: Duration = Duration::from_millis(500);
 const RED: u32 = 0xFF5555;
 
 thread_local! {
@@ -83,12 +83,17 @@ pub(super) struct NativeShaders {
     /// Set while an entity of the layer's kinds is culled (`Game::culled_for_rays`): occlusion
     /// then moves its model to `ray_only` instead of dropping it.
     pub ray_keeps: std::cell::Cell<bool>,
+    /// Where each held item starts in the frame's hand (first vertex) with its
+    /// `[[entity_materials]]` id, the arm's 0 (`Game::hand_geometry`), up to the renderer
+    /// taking them.
+    pub hand_materials: std::cell::RefCell<Vec<(u32, u32)>>,
 }
 
 impl NativeShaders {
-    /// Gives `renderer` the frame's entity runs and its ray-only entities.
+    /// Gives `renderer` the frame's entity runs, its ray-only entities and the hand's ids.
     pub fn hand_over(&mut self, renderer: &mut horizon_client::gfx::Renderer) {
         renderer.take_entity_runs(self.entity_runs.get_mut(), self.posed_runs.get_mut());
+        renderer.take_hand_materials(self.hand_materials.get_mut());
         renderer.take_ray_only(self.ray_only.get_mut(), self.ray_runs.get_mut());
     }
 
@@ -137,6 +142,16 @@ impl NativeShaders {
         self.looked = None;
     }
 
+    /// The world's block tags changed: a pack whose `[[materials]] blocks` name one is built
+    /// again by the next scan, as an edit to its files would be.
+    pub fn retag(&mut self) {
+        if !Pack::read_manifest(&self.resolved).is_ok_and(|m| m.material_block_tags()) {
+            return;
+        }
+        self.stamp = self.stamp.map(|s| s.wrapping_add(1));
+        self.looked = None;
+    }
+
     /// Reconciles a due fingerprint scan for `path` against the last recorded stamp.
     /// Records `stamp` on cached refusals as well as new builds so reverting to a previously
     /// refused revision while another revision is building, then restoring the cancelled revision,
@@ -178,8 +193,8 @@ enum ScanAction {
 impl Game<'_> {
     /// The pack's `[entity]` stage lights vertices `run` of the entity geometry as `kind`. A
     /// run is named once it is drawn, and with its end: what no caller names stays Horizon's
-    /// own draw (items, particles, fire, beams, ropes, text, and whatever is added without a
-    /// word here), so a run ends before any of those. Within a run, quads of another batch
+    /// own draw (fire, beams, ropes, text, the hand, and whatever is added without a word
+    /// here), so a run ends before any of those. Within a run, quads of another batch
     /// material (a translucent item in a hand, an energy swirl) and unlit overlays (the beam
     /// that heals the dragon, an End portal) stay Horizon's all the same: `EntityBatch` names
     /// only its ordinary quads, and the stage's shader passes the unlit ones on.
@@ -197,6 +212,31 @@ impl Game<'_> {
                 .borrow_mut()
                 .push(posed, kind);
         }
+    }
+
+    /// The entity vertices from `start` on (and the posed ones from now on) are an entity of
+    /// type `name`, or a block entity of block `name` with `block_entity`: the stage reads the
+    /// pack's `[[entity_materials]]` id for them (`EntityRuns::mark`).
+    pub(in crate::game) fn mark_entity_material(
+        &self,
+        start: usize,
+        name: &str,
+        block_entity: bool,
+    ) {
+        let kind = if block_entity { EntityKind::BlockEntity } else { EntityKind::Entity };
+        self.mark_material(start, name, kind);
+    }
+
+    /// `mark_entity_material` for `name` as what `kind` draws: an item by its id with
+    /// `EntityKind::Item`.
+    pub(in crate::game) fn mark_material(&self, start: usize, name: &str, kind: EntityKind) {
+        let Some(r) = self.renderer.as_ref().filter(|r| r.names_entity_runs()) else {
+            return;
+        };
+        let id = r.native_entity_material(name, kind);
+        self.native_shaders.entity_runs.borrow_mut().mark(start, id);
+        let posed = self.posed_vertices() as usize;
+        self.native_shaders.posed_runs.borrow_mut().mark(posed, id);
     }
 
     /// Where the next run's posed vertices start (`lit_posed_entity`).
@@ -219,6 +259,17 @@ impl Game<'_> {
     /// Vertices `run` are block entities' models.
     pub(super) fn lit_block_entity(&self, run: std::ops::Range<usize>) {
         self.lit_run(run, self.posed_vertices(), EntityKind::BlockEntity);
+    }
+
+    /// Vertices `run`, and the posed ones from `posed` on, are an item: a dropped one, one in a
+    /// frame or an item display.
+    pub(super) fn lit_item(&self, run: std::ops::Range<usize>, posed: u32) {
+        self.lit_run(run, posed, EntityKind::Item);
+    }
+
+    /// Vertices `run` are particles.
+    pub(super) fn lit_particles(&self, run: std::ops::Range<usize>) {
+        self.lit_run(run, self.posed_vertices(), EntityKind::Particle);
     }
 
     /// What `draw` adds to `out` is entities' models (`lit_entity`), on the GPU too.
@@ -377,6 +428,11 @@ impl Game<'_> {
             manifest_refused: manifest_refused.clone(),
         };
         let path_owned = path.to_path_buf();
+        // `[[materials]] blocks` tags resolve against the world's tags as they are now.
+        let block_tags = super::shader_packs::synced_block_tags(
+            self.remote.as_ref().map(|r| (r.builtin.as_ref(), r.registries.as_ref())),
+        )
+        .unwrap_or_else(|| world_items!(self).block_tags.clone());
         let render = self.pack.render.clone();
         let assets = self.pack.assets.clone();
         let layer_names = self.pack.layer_names.clone();
@@ -430,7 +486,7 @@ impl Game<'_> {
                 if !listed.is_empty() {
                     let macros = horizon_shaders::Macros::standard();
                     let properties = horizon_shaders::Properties::parse(&listed, &macros);
-                    let ids = horizon_shaders::BlockIds::parse(&properties);
+                    let ids = horizon_shaders::BlockIds::parse(&properties).with_block_tags(&block_tags);
                     let table = super::shader_packs::block_id_table_from(
                         &render,
                         &assets,

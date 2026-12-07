@@ -87,6 +87,36 @@ pub struct PackInputs {
     pub end_flash_direction: Vec3,
     /// The dimension type's `ambient_light` (`ambientLight`).
     pub ambient_light: f32,
+    /// The running Horizon pack's `[[dimensions]]` key for the camera's dimension
+    /// (`Frame.dimension_key`), 0 when none names it.
+    pub dimension_key: u32,
+    /// The camera's dimension for a Horizon pack (`Frame.dimension`): 0 the Overworld, -1 the
+    /// Nether, 1 the End, 2 one a data pack or a mod adds.
+    pub dimension: i32,
+    /// The running Horizon pack's `[[biomes]]` key for the biome at the camera
+    /// (`Frame.biome_key`), 0 when none names it or its chunk isn't loaded.
+    pub biome_key: u32,
+    /// The hands' items for a Horizon pack, main hand first: their `[[entity_materials]]` ids
+    /// (`Frame.held_item`) and the block light they give (`Frame.held_light`).
+    pub native_held_items: [u32; 2],
+    pub native_held_light: [u32; 2],
+    /// The dynamic lights for a Horizon pack (`Frame.dynamic_lights`), gathered while it runs
+    /// whether Horizon Extras' Dynamic Lights is on or not: camera-relative position and level.
+    pub native_dynamic_lights: [[f32; 4]; 16],
+    pub native_dynamic_light_count: u32,
+    /// The local date (year, month, day) and time (hour, minute, second) for a Horizon pack
+    /// (`Frame.date`, `clock`).
+    pub date: [u32; 3],
+    pub clock: [u32; 3],
+    /// The boss bar shown first (`Frame.boss_battle`): 0 none, 1 the dragon's, 2 the Wither's,
+    /// 3 a raid's, 4 another.
+    pub boss_battle: u32,
+    /// The block the crosshair is on and its `[[materials]]` id (`Frame.selected_block`,
+    /// `selected_block_material`).
+    pub selected_block: Option<[i32; 3]>,
+    pub selected_block_material: u32,
+    /// The `[[entity_materials]]` id of what the player rides (`Frame.vehicle`).
+    pub vehicle: u32,
     /// The player's cave mood, 0..1 (`BiomeAmbientSoundsHandler`'s moodiness):
     /// `playerMood` and `constantMood`.
     pub mood: f32,
@@ -154,9 +184,9 @@ pub struct PlayerStatus {
 }
 
 /// `maxPlayerHunger`, `maxPlayerAir` and `maxPlayerArmor`: Minecraft's own maximums.
-const MAX_HUNGER: f32 = 20.0;
-const MAX_AIR: f32 = 300.0;
-const MAX_ARMOR: f32 = 50.0;
+pub(super) const MAX_HUNGER: f32 = 20.0;
+pub(super) const MAX_AIR: f32 = 300.0;
+pub(super) const MAX_ARMOR: f32 = 50.0;
 
 /// One uniform's value: up to 16 floats or 3 integers.
 #[derive(Clone, Copy, Debug)]
@@ -503,17 +533,39 @@ pub fn tilt_matrix(tilt: f32) -> Mat4 {
 
 /// The world direction of the shadow light (7.1): the sun by day, the moon by night.
 pub fn shadow_light(frame: &Frame, shadow: &Shadow) -> Vec3 {
-    body(light_angle(frame), shadow.sun_path_rotation).normalize()
+    moon_light(frame, shadow, frame.sky.moon_angle)
 }
 
-/// The sky angle in degrees of the body that lights the frame: the sun by day, the moon by
-/// night.
-pub fn light_angle(frame: &Frame) -> f32 {
+/// `shadow_light` with the moon at `moon_angle` degrees (a native pack's `[sky] moon_period`).
+pub fn moon_light(frame: &Frame, shadow: &Shadow, moon_angle: f32) -> Vec3 {
+    body(light_angle(frame, moon_angle), shadow.sun_path_rotation).normalize()
+}
+
+/// How far in degrees a native pack's light moves between Shadow Cache redraws: the sun covers
+/// it in about 0.8 s of a running day, and a shadow 10 blocks long moves 0.04 blocks.
+pub const NATIVE_LIGHT_STEP: f32 = 0.25;
+
+/// `moon_light` for a native pack: with the Shadow Cache on, its sky angle moves in steps of
+/// `NATIVE_LIGHT_STEP`, so the kept map stays the light's between steps instead of being drawn
+/// again every frame of a running day. `shaders/` packs keep `moon_light`, to Iris's bit.
+pub fn native_light(frame: &Frame, shadow: &Shadow, moon_angle: f32) -> Vec3 {
+    let angle = light_angle(frame, moon_angle);
+    let angle = if frame.shadow_cache {
+        (angle / NATIVE_LIGHT_STEP).round() * NATIVE_LIGHT_STEP
+    } else {
+        angle
+    };
+    body(angle, shadow.sun_path_rotation).normalize()
+}
+
+/// The sky angle in degrees of the body that lights the frame: the sun by day, the moon (at
+/// `moon_angle`) by night.
+pub fn light_angle(frame: &Frame, moon_angle: f32) -> f32 {
     let sun_angle = (frame.sky.sun_angle / 360.0 + 0.25).rem_euclid(1.0);
     if sun_angle < 0.5 {
         frame.sky.sun_angle
     } else {
-        frame.sky.moon_angle
+        moon_angle
     }
 }
 
@@ -537,7 +589,7 @@ pub fn world_look(frame: &Frame, sun_path_rotation: Option<f32>) -> crate::rende
         fog,
         sun_direction: body(sky.sun_angle, tilt).normalize(),
         moon_direction: body(sky.moon_angle, tilt).normalize(),
-        light_direction: body(light_angle(frame), tilt).normalize(),
+        light_direction: body(light_angle(frame, sky.moon_angle), tilt).normalize(),
         sun_angle: day_fraction(sky.sun_angle),
         sky_light_factor: sky.sky_light_factor,
         sky_light_color: sky.sky_light_color,
@@ -2771,6 +2823,26 @@ pub(super) mod initial_history_tests {
         assert!((tilted.sun_direction.length() - 1.0).abs() < 1e-5);
     }
 
+    #[test]
+    fn a_native_light_moves_in_steps_only_with_the_shadow_cache() {
+        let hud = HudBatch::scratch([1280, 720]);
+        let mut f = frame(&hud);
+        let shadow = Shadow::default();
+        let at = |f: &mut Frame<'_>, sun: f32| {
+            f.sky.sun_angle = sun;
+            f.sky.moon_angle = sun + 180.0;
+            native_light(f, &shadow, f.sky.moon_angle)
+        };
+        f.shadow_cache = true;
+        // within one step the light holds still, so the kept shadow map stays valid
+        assert_eq!(at(&mut f, 30.01), at(&mut f, 30.12));
+        assert_ne!(at(&mut f, 30.01), at(&mut f, 30.2));
+        // on a step it is the plain light
+        assert!((at(&mut f, 30.25) - moon_light(&f, &shadow, f.sky.moon_angle)).length() < 1e-6);
+        f.shadow_cache = false;
+        assert_ne!(at(&mut f, 30.01), at(&mut f, 30.12));
+    }
+
     pub(in crate::gfx) fn frame(hud: &HudBatch) -> Frame<'_> {
         Frame {
             eye: glam::DVec3::ZERO,
@@ -2822,6 +2894,7 @@ pub(super) mod initial_history_tests {
             entity_motion: &[],
             entity_motion_posed: &[],
             colored_lights: &[],
+            dynamic_light_grid: None,
             emissive_layers: &[],
             shadow_only: &[],
             entity_spans: &[],

@@ -247,10 +247,10 @@ fn counts_and_memory_are_bounded() {
             .collect::<String>()
     };
     let small = "buffer = 4\nelement = \"u32\"";
-    parse(&many(8, small)).unwrap();
+    parse(&many(16, small)).unwrap();
     refused(
-        &many(9, small),
-        "9 [[resource]] entries; a pack may declare 8",
+        &many(17, small),
+        "17 [[resource]] entries; a pack may declare 16",
     );
     // Two 16 MiB caches fit, and nothing more.
     let half = "buffer = 16777216\nelement = \"vec4<u32>\"";
@@ -394,11 +394,10 @@ fn what_four_targets_took_still_passes() {
 }
 
 /// 16 outputs at most, the bindings below the scene's, whatever they take: 17 at 0.25 are
-/// 17/16 of a texture. (Today the 12 post passes allow 11.)
+/// 17/16 of a texture; 16 fit, now that 100 post passes reach them.
 #[test]
 fn post_outputs_are_at_most_sixteen() {
-    let e = parse(&outputs(&[Some(0.25); 16])).unwrap_err();
-    assert!(e.contains("post passes; a pack may chain 12"), "{e}");
+    parse(&outputs(&[Some(0.25); 16])).unwrap();
     refused(
         &outputs(&[Some(0.25); 17]),
         "17 [[post]] outputs; a pack may write 16",

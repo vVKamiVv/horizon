@@ -6,6 +6,7 @@
 
 use horizon_client::camera::CameraFluid;
 use horizon_client::gfx::pack_uniforms::{PackInputs, PlayerStatus};
+use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::mod_list::ModList;
 use horizon_client::shader_options::ShaderOptions;
 use horizon_client::text::Text;
@@ -150,7 +151,7 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
     let path = if dev_pack().is_some() {
         dir.join(picked)
     } else {
-        horizon_client::shader_pack_list::resolve(&dir, picked).1
+        resolved(&dir, picked)
     };
     let owned = !picked.is_empty()
         && path
@@ -161,7 +162,7 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
     let own = horizon_shader_api::package::is_pack(&path);
     // Read once, for the frame and ray tracing alike; a pack refused before is neither.
     let manifest = (owned && own && outcome(&path) != Some(false))
-        .then(|| horizon_shader_api::Pack::read_manifest(&path).ok())
+        .then(|| horizon_client::shader_pack_list::read_manifest(&path).ok())
         .flatten();
     let linear = (manifest.as_ref()).filter(|_| active).map(|m| m.blend);
     PickedPack {
@@ -173,12 +174,34 @@ fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) ->
     }
 }
 
+/// `shader_pack_list::resolve`'s path for `picked`, looked up again once `LOOK_EVERY` has passed
+/// or the pick changed, as `NativeShaders::resolve_path` does: the frame asks for its shape every
+/// frame, and the lookup reads every pack's file in the folder.
+fn resolved(dir: &std::path::Path, picked: &str) -> std::path::PathBuf {
+    use super::native_shaders::LOOK_EVERY;
+    thread_local! {
+        static RESOLVED: std::cell::RefCell<Option<(String, std::time::Instant, std::path::PathBuf)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    RESOLVED.with_borrow_mut(|kept| {
+        if let Some((was, at, path)) = kept
+            && was == picked
+            && at.elapsed() < LOOK_EVERY
+        {
+            return path.clone();
+        }
+        let path = horizon_client::shader_pack_list::resolve(dir, picked).1;
+        *kept = Some((picked.to_owned(), std::time::Instant::now(), path.clone()));
+        path
+    })
+}
+
 /// Whether the pack at `path` has passes that draw the terrain flat where the device can,
 /// reading translucent quads beside their section's solid ones: a `shaders/` pack, taken to
 /// draw terrain, or one of Horizon's own with a `[shadow]` pass.
 fn pack_draws_flat(path: &std::path::Path) -> bool {
     !horizon_shader_api::package::is_pack(path)
-        || horizon_shader_api::Pack::read_manifest(path).is_ok_and(|m| m.shadow.is_some())
+        || horizon_client::shader_pack_list::read_manifest(path).is_ok_and(|m| m.shadow.is_some())
 }
 
 /// Whether the pack at `path` reads the solid quads as vertices, not their compact records: a
@@ -329,7 +352,19 @@ fn resolve_block_tags(
         &horizon_protocol::registry::Dynamic,
     )>,
 ) -> BlockIds {
-    let tags = synced.and_then(|(builtin, dynamic)| {
+    let tags = synced_block_tags(synced);
+    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+}
+
+/// The world's block tags as a connection synced them, by name; `None` without a connection or
+/// its block tags (the world's own, `fallback` above, then hold).
+pub(in crate::game) fn synced_block_tags(
+    synced: Option<(
+        &horizon_protocol::registry::Builtin,
+        &horizon_protocol::registry::Dynamic,
+    )>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    synced.and_then(|(builtin, dynamic)| {
         let names = builtin.get("minecraft:block")?;
         let tags = dynamic.tags.get("minecraft:block")?;
         Some(
@@ -346,8 +381,7 @@ fn resolve_block_tags(
                 })
                 .collect(),
         )
-    });
-    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+    })
 }
 
 #[cfg(test)]
@@ -743,6 +777,9 @@ impl Game<'_> {
             .get(&(at.x >> 4, at.z >> 4))
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
+        let (native_held_items, native_held_light) = self.native_held_for_pack();
+        let (now, selected) = (chrono::Local::now(), self.native_selected_block());
+        use chrono::{Datelike, Timelike};
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
         let info = biome.map(|b| world_biomes!(self).get(b));
@@ -801,6 +838,33 @@ impl Game<'_> {
             end_flash,
             end_flash_direction,
             ambient_light: dimension.map_or(0.0, |d| d.ambient_light),
+            dimension_key: (self.renderer.as_ref())
+                .map_or(0, |r| r.native_dimension_key(self.dim.id())),
+            dimension: match self.dim {
+                Dim::Overworld => 0,
+                Dim::Nether => -1,
+                Dim::End => 1,
+                Dim::Extra(_) => 2,
+            },
+            biome_key: (self.renderer.as_ref().zip(info))
+                .map_or(0, |(r, b)| r.native_biome_key(&b.name)),
+            native_held_items,
+            native_held_light,
+            // `gather_dynamic_lights` fills them later in the frame.
+            native_dynamic_lights: Default::default(),
+            native_dynamic_light_count: 0,
+            date: [now.year() as u32, now.month(), now.day()],
+            clock: [now.hour(), now.minute(), now.second()],
+            boss_battle: match self.boss_overlay.first_key() {
+                None => 0,
+                Some(Some("entity.minecraft.ender_dragon")) => 1,
+                Some(Some("entity.minecraft.wither")) => 2,
+                Some(Some(k)) if k.starts_with("event.minecraft.raid") => 3,
+                Some(_) => 4,
+            },
+            selected_block: selected.map(|s| s.0),
+            selected_block_material: selected.map_or(0, |s| s.1),
+            vehicle: self.native_vehicle_material(),
             mood: self.ambience.moodiness,
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
@@ -858,6 +922,10 @@ impl Game<'_> {
     /// Tag-dependent ID tables and cached block entity IDs must be rebuilt after a
     /// world's data packs or a remote server replace their tags.
     pub(super) fn invalidate_tagged_shader_ids(&mut self) {
+        // A Horizon pack whose `[[materials]] blocks` name a tag is built again with the new tags.
+        if self.renderer.as_ref().is_some_and(|r| r.native_pack_name().is_some()) {
+            self.native_shaders.retag();
+        }
         if self
             .pack_ids
             .as_ref()
@@ -963,6 +1031,45 @@ impl Game<'_> {
         };
         ([first.0, hands[1].0], [first.1, hands[1].1])
     }
+
+    /// The hands' items for a Horizon pack, main hand first: their `[[entity_materials]]` ids
+    /// (`frame.held_item`) and the block light they give (`frame.held_light`).
+    /// The block the crosshair is on and the running Horizon pack's `[[materials]]` id for its
+    /// particle sprite; `None` without a pack or a block.
+    fn native_selected_block(&self) -> Option<([i32; 3], u32)> {
+        let renderer = self.renderer.as_ref().filter(|r| r.native_pack_name().is_some())?;
+        let Some(mod_api::CrosshairTarget::Block { pos, .. }) = self.crosshair_target() else {
+            return None;
+        };
+        let state = self.world.block(pos.x, pos.y, pos.z);
+        let layer = self.pack.render.model_catalog.particle(state);
+        Some(([pos.x, pos.y, pos.z], layer.map_or(0, |l| renderer.native_layer_material(l))))
+    }
+
+    /// The running Horizon pack's `[[entity_materials]]` id for what the player rides.
+    fn native_vehicle_material(&self) -> u32 {
+        let (Some(renderer), Some(id)) = (&self.renderer, self.riding) else {
+            return 0;
+        };
+        let kind = (self.boats.iter().find(|b| b.id == id).map(|b| b.entity_type()))
+            .or_else(|| self.carts.iter().find(|c| c.id == id).map(|c| c.kind.id().to_owned()))
+            .or_else(|| self.mobs.iter().find(|m| m.id == id).map(|m| m.kind.id.to_string()));
+        kind.map_or(0, |k| renderer.native_entity_material(&k, EntityKind::Entity))
+    }
+
+    fn native_held_for_pack(&self) -> ([u32; 2], [u32; 2]) {
+        let Some(renderer) = &self.renderer else {
+            return ([0; 2], [0; 2]);
+        };
+        let lum = self.luminance();
+        let hands = [self.selected, super::shield::OFFHAND_SLOT].map(|slot| {
+            self.stack_in(slot).map_or((0, 0), |s| {
+                let id = renderer.native_entity_material(&s.item, EntityKind::Item);
+                (id, u32::from(lum.of(&s.item)))
+            })
+        });
+        (hands.map(|h| h.0), hands.map(|h| h.1))
+    }
 }
 
 impl Game<'_> {
@@ -978,6 +1085,7 @@ impl Game<'_> {
     }
 
     fn mark_entity_part(&self, start: usize, name: &str, translucent: bool) {
+        self.mark_entity_material(start, name, false);
         let id = match &self.pack_ids {
             Some(ids) => ids
                 .entities
@@ -998,6 +1106,10 @@ impl Game<'_> {
 
     /// Starts a span for the block entity of block state `state`.
     pub(super) fn mark_block_entity(&self, start: usize, state: u32) {
+        let block = self.pack.assets.registry.state(horizon_world::registry::BlockStateId(state));
+        if let Some(block) = block {
+            self.mark_entity_material(start, &block.name, true);
+        }
         let Some(ids) = &self.pack_ids else {
             if native_spans() {
                 self.push_span(start, "BLOCK_ENTITIES", state as i32);

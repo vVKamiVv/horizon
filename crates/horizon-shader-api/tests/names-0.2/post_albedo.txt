@@ -1,0 +1,5 @@
+# `[material] surface_albedo = true`'s names in the post and compute preludes, on top of
+# post.txt's or compute.txt's, and a pack without it none (2026-12-04).
+scene_albedo
+AlbedoData
+albedo_at

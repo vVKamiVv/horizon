@@ -28,6 +28,8 @@ pub(super) struct ComputePass {
     workgroup: [u32; 3],
     dispatch: Dispatch,
     pub(super) scene: Option<naga::Module>,
+    /// False where its `when` option is off: it doesn't run.
+    on: bool,
 }
 
 /// A post pass's kept bindings, and its layouts: the chain's shared entries and those, which
@@ -266,7 +268,7 @@ pub(super) fn chain_cancellable(
         return Err(BuildError::Refused(why));
     }
     let (computes, ordinary): (Vec<_>, Vec<_>) = stages.into_iter().partition(computing);
-    let mut store = KeptStore::declared(kept, [1, 1]);
+    let mut store = KeptStore::declared(&switched(kept, constants), [1, 1]);
     // The ordinary passes' layouts first, so a pass's index is its index in the chain.
     let (plain, compute): (Vec<_>, Vec<_>) = manifest.post.iter().partition(|p| !p.compute);
     let plain = plain.into_iter().map(|p| (p, false));
@@ -345,9 +347,27 @@ pub(super) fn chain_cancellable(
             workgroup: entry.workgroup.unwrap_or([1, 1, 1]),
             dispatch: entry.dispatch.unwrap_or(Dispatch::Pixels),
             scene: stage.scene,
+            on: super::super::native_pack::option_on(constants, entry.when.as_ref()),
         });
     }
     Ok((ordinary, Some(store)))
+}
+
+/// `kept` with each texture whose `when` option is off made 1×1 (zeros), for the passes that
+/// still bind it.
+pub(in crate::gfx) fn switched(kept: &Kept, constants: &[(String, f64)]) -> Kept {
+    let mut kept = kept.clone();
+    for r in &mut kept.resources {
+        if let Shape::Fixed { format, .. } | Shape::Scaled { format, .. } = r.shape
+            && !super::super::native_pack::option_on(constants, r.when.as_ref())
+        {
+            r.shape = Shape::Fixed {
+                format,
+                size: [1, 1],
+            };
+        }
+    }
+    kept
 }
 
 /// A compute pass's pipeline from its checked `module` (`horizon_cs_compute`), with the option
@@ -408,7 +428,7 @@ pub(super) fn dispatch(
     };
     let ordinary = k.passes.len() - k.computes.len();
     for (c, p) in k.computes.iter().enumerate() {
-        if p.at == Some(at) {
+        if p.at == Some(at) && p.on {
             let pipeline = traced.and_then(|t| t[c].as_ref()).unwrap_or(&p.pipeline);
             let timing = timing.as_deref_mut();
             record(p, encoder, (&groups[ordinary + c], pipeline), size, timing);
@@ -460,6 +480,7 @@ pub(super) fn target(kept: &Option<KeptStore>, writes: Writes) -> wgpu::TextureF
             Shape::Fixed { format: f, .. } | Shape::Scaled { format: f, .. } => format(f),
             Shape::Buffer { .. } => unreachable!("the check takes only a texture as an output"),
         },
+        (_, Writes::World(format)) => format,
         _ => super::INTERMEDIATE,
     }
 }
@@ -666,7 +687,7 @@ impl NativePost {
         };
         let first = k.computes.len() - worlds;
         let pipelines = traced.map(|(trace, _)| &trace.computes[first..]);
-        for (w, p) in k.computes[first..].iter().enumerate() {
+        for (w, p) in k.computes[first..].iter().enumerate().filter(|(_, p)| p.on) {
             let pipeline = pipelines.and_then(|t| t[w].as_ref()).unwrap_or(&p.pipeline);
             let group = &k.worlds[k.parity * worlds + w];
             record(
@@ -878,7 +899,7 @@ impl Signature {
             return None;
         }
         let mut hasher = std::hash::DefaultHasher::new();
-        format!("{kept:?}").hash(&mut hasher);
+        format!("{:?}", switched(kept, constants)).hash(&mut hasher);
         for s in &report.stages {
             (format!("{:?}", s.kind), &s.file, &s.source, &s.scene_source).hash(&mut hasher);
         }

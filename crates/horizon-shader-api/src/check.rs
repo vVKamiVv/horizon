@@ -146,6 +146,29 @@ impl CheckedStage {
         })
     }
 
+    /// Whether the entity stage reads the shared atlas's LabPBR maps (`entity_normal_map`,
+    /// `entity_specular_map`): its pack's files name one (`stages::names_entity_maps`), so the
+    /// frame's group binds them.
+    pub fn entity_maps(&self) -> bool {
+        self.module
+            .global_variables
+            .iter()
+            .any(|(_, g)| g.name.as_deref() == Some("horizon_entity_normals"))
+    }
+
+    /// Whether `EntityInput` has `entity_material` (`inputs::ENTITY_MATERIAL`): its pack's files
+    /// name it (`stages::names_entity_material`), so the renderer's constructor passes it.
+    pub fn entity_material(&self) -> bool {
+        self.module.types.iter().any(|(_, t)| match &t.inner {
+            naga::TypeInner::Struct { members, .. } => {
+                t.name.as_deref() == Some("EntityInput")
+                    && (members.iter())
+                        .any(|m| m.name.as_deref() == Some(crate::inputs::ENTITY_MATERIAL.name))
+            }
+            _ => false,
+        })
+    }
+
     /// Whether the stage's input has its light-source fields (`inputs::light_source`): its
     /// pack's files name one (`stages::names_light_source`), so the renderer's constructor of
     /// it passes them.
@@ -401,8 +424,57 @@ impl Report {
 pub struct Image {
     pub width: u32,
     pub height: u32,
-    /// RGBA, 8 bits a channel, rows from the top.
-    pub rgba: Vec<u8>,
+    /// Slices, 1 for a 2D texture.
+    pub depth: u32,
+    /// The texels in the texture's `format` (RGBA8 for a PNG), rows from the top, slice after
+    /// slice.
+    pub texels: Vec<u8>,
+}
+
+/// The image of the `[[textures]]` entry `t` from its file's `bytes`: a PNG decoded (its slices
+/// stacked top to bottom where `depth` > 1), or a raw file of exactly its size's texels.
+pub fn texture_image(t: &crate::manifest::PackTexture, bytes: &[u8]) -> Result<Image, String> {
+    let mut image = match t.size {
+        None => decode_png(bytes)?,
+        Some([width, height]) => {
+            let want = u64::from(width)
+                * u64::from(height)
+                * u64::from(t.depth)
+                * u64::from(t.format.bytes());
+            if bytes.len() as u64 != want {
+                return Err(format!(
+                    "{} bytes; {width}×{height}×{} texels of {:?} are {want}",
+                    bytes.len(),
+                    t.depth,
+                    t.format
+                ));
+            }
+            return Ok(Image {
+                width,
+                height,
+                depth: t.depth,
+                texels: bytes.to_vec(),
+            });
+        }
+    };
+    if t.depth > 1 {
+        let max = crate::manifest::MAX_TEXTURE_3D_SIZE;
+        if image.height % t.depth != 0 {
+            return Err(format!(
+                "{} rows don't split into {} slices",
+                image.height, t.depth
+            ));
+        }
+        image.height /= t.depth;
+        image.depth = t.depth;
+        if image.width > max || image.height > max {
+            return Err(format!(
+                "slices of {}×{}; a 3D texture is at most {max} a side",
+                image.width, image.height
+            ));
+        }
+    }
+    Ok(image)
 }
 
 /// Decodes the PNG `bytes` into RGBA8.
@@ -440,7 +512,8 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
     Ok(Image {
         width,
         height,
-        rgba,
+        depth: 1,
+        texels: rgba,
     })
 }
 
@@ -479,11 +552,21 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(p) => problems.extend(p),
         }
     }
-    // The options the shadow map's size follows need no `override`: the frame has the size.
+    // The options the shadow map's size, the sun's tilt and the moon's orbit follow need no
+    // `override`: the frame has the size, the directions and the moon. Nor do those that only switch passes off (`when`).
     let sizes: Vec<&String> = m
         .shadow
         .iter()
         .flat_map(|s| s.resolution_option.iter().chain(&s.distance_option))
+        .chain(m.sky.iter().flat_map(|s| &s.moon_period_option))
+        .chain(m.sky.iter().flat_map(|s| &s.sun_path_rotation_option))
+        .chain(
+            m.post
+                .iter()
+                .chain(&m.kept.before_world)
+                .flat_map(|s| &s.when),
+        )
+        .chain(m.kept.resources.iter().flat_map(|r| &r.when))
         .collect();
     if problems.is_empty() {
         for option in m.options.iter().filter(|o| !sizes.contains(&&o.id)) {
@@ -508,7 +591,7 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
     }
     let mut textures = Vec::new();
     for t in &m.textures {
-        match decode_png(pack.source_bytes(&t.file).unwrap_or_default()) {
+        match texture_image(t, pack.source_bytes(&t.file).unwrap_or_default()) {
             Ok(image) => textures.push((t.clone(), image)),
             Err(e) => problems.push(problem(&t.file, e)),
         }
@@ -581,6 +664,16 @@ fn check_entry(
             file,
         ));
     }
+    if kind == StageKind::Material && pack.manifest.shadow.as_ref().is_some_and(|s| s.stage) {
+        problems.extend(function_signature(
+            &module,
+            "shadow",
+            &["ShadowInput"],
+            "vec4<f32>",
+            crate::stages::SHADOW_SIGNATURE,
+            file,
+        ));
+    }
     problems.extend(api_rules(&module, kind, &own));
     problems.extend(constructions(&module, &own));
     problems.extend(step_rules(&module, &own));
@@ -595,7 +688,7 @@ fn check_entry(
     if kind == StageKind::Material {
         let what = "a kept resource: it runs in a vertex shader, which reads none, and casts the \
                     shadow, which gets none";
-        let kept = KEPT_BINDING..=u32::MAX;
+        let kept = KEPT_BINDING..=KEPT_BINDING + 2 * crate::kept::MAX_RESOURCES as u32 - 1;
         problems.extend(vertex_reach(
             &module,
             &info,
@@ -603,6 +696,9 @@ fn check_entry(
             &pack.manifest,
             (kept, what),
         ));
+        if pack.manifest.shadow.as_ref().is_some_and(|s| s.stage) {
+            problems.extend(shadow_reach(&module, &info, &composed));
+        }
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -792,6 +888,18 @@ fn undeclared(mut problems: Vec<Problem>, m: &crate::Manifest, kind: StageKind) 
         (m.kept.resources.iter()).any(|r| r.name == n || format!("{}_previous", r.name) == n)
     };
     for p in &mut problems {
+        let opaque = ["opaque_depth", "opaque_color"].into_iter().find(|n| {
+            p.message
+                .starts_with(&format!("no definition in scope for identifier: `{n}`"))
+                && kind == StageKind::Post
+                && m.post_opaque
+        });
+        if let Some(n) = opaque {
+            p.message = format!(
+                "`{n}` is taken after the deferred passes: a deferred pass reads the world before \
+                 translucent terrain as `scene_color` and `scene_depth`"
+            );
+        }
         let name = (p
             .message
             .strip_prefix("no definition in scope for identifier: `"))
@@ -901,6 +1009,36 @@ fn vertex_reach(
                 .to_range()
                 .map(|r| r.start);
             problems.push(located(composed, at, format!("`{name}` reaches {what}")));
+        }
+    }
+    problems
+}
+
+/// Where a material stage's `shadow` (`[shadow] stage = true`) reaches a group 3 binding but the
+/// frame: the shadow pass binds the frame alone, and draws the map the stages read.
+fn shadow_reach(module: &naga::Module, info: &ModuleInfo, composed: &Composed) -> Vec<Problem> {
+    let bound: Vec<_> = (module.global_variables.iter())
+        .filter(|(_, g)| (g.binding.as_ref()).is_some_and(|b| b.group == GROUP && b.binding != 0))
+        .collect();
+    let mut problems = Vec::new();
+    for (handle, f) in module.functions.iter() {
+        if f.name.as_deref() != Some("shadow") {
+            continue;
+        }
+        for (g, global) in &bound {
+            if !info[handle][*g].is_empty() {
+                let at = module
+                    .functions
+                    .get_span(handle)
+                    .to_range()
+                    .map(|r| r.start);
+                let name = global.name.as_deref().unwrap_or_default();
+                problems.push(located(
+                    composed,
+                    at,
+                    format!("`shadow` reaches `{name}`: the shadow pass binds the frame alone"),
+                ));
+            }
         }
     }
     problems
@@ -1184,6 +1322,7 @@ fn constructions(module: &naga::Module, own: &Composed) -> Vec<Problem> {
         .chain([
             Frame::WGSL.name,
             DISPLACEMENT_INPUT.name,
+            crate::inputs::SHADOW_INPUT.name,
             COMPUTE_INPUT.name,
             "SurfaceData",
             RAY_HIT.name,

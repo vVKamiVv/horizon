@@ -974,16 +974,16 @@ fn float_stars_keep_the_original_rgb_with_brightness_as_coverage() {
 }
 
 /// A device for the real material layout, which binds the terrain arrays and the pack's frame
-/// together.
+/// together (the frame's dynamic light volume included: 20 sampled textures).
 fn material_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = super::super::test_gpu::instance();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-    if adapter.limits().max_sampled_textures_per_shader_stage < 19 {
+    if adapter.limits().max_sampled_textures_per_shader_stage < 20 {
         return None;
     }
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         required_limits: wgpu::Limits {
-            max_sampled_textures_per_shader_stage: 19,
+            max_sampled_textures_per_shader_stage: 20,
             ..Default::default()
         },
         ..Default::default()

@@ -191,7 +191,10 @@ fn native_screens(pack: &crate::shader_pack_list::Entry) -> Vec<PackScreen> {
         if count == 0 {
             return Vec::new();
         }
-        let items = (0..count).map(|o| Item::Option(o as u16)).collect();
+        // The Profile button first, where the pack has profiles, then every option.
+        let profile = (!pack.profiles.is_empty()).then_some(Item::Profile);
+        let options = (0..count).map(|o| Item::Option(o as u16));
+        let items = profile.into_iter().chain(options).collect();
         return vec![PackScreen {
             title: lang::get(GENERAL),
             about: lang::get(PACK_SETTINGS),
@@ -217,6 +220,7 @@ fn native_screens(pack: &crate::shader_pack_list::Entry) -> Vec<PackScreen> {
                 .iter()
                 .filter_map(|item| match *item {
                     PageItem::Option(o) if o < count => Some(Item::Option(o as u16)),
+                    PageItem::Profile if !pack.profiles.is_empty() => Some(Item::Profile),
                     PageItem::Page(p) if p < pack.pages.len() && p != i => {
                         Some(Item::Link(p as u16))
                     }
@@ -263,9 +267,20 @@ fn parts(item: Item, s: &Settings, screens: &[PackScreen]) -> (String, Option<St
             lang::get("Ray Tracing"),
             Some(lang::get(s.horizon.ray_tracing.label())),
         ),
-        Item::Profile => match classic(s) {
-            Some(o) => shell::name_and_value(&plain(o.profile_label())),
-            None => (String::new(), None),
+        Item::Profile => match (native(s), classic(s)) {
+            (Some((_, pack)), _) => {
+                let value = match pack.current_profile() {
+                    Some(p) => pack.profiles[p].name.clone(),
+                    None => lang::get("generator.custom"),
+                };
+                let label = Text::option_name_value(
+                    Text::literal(lang::get("horizon.shader_options.profile")),
+                    Text::literal(value),
+                );
+                shell::name_and_value(&plain(label))
+            }
+            (None, Some(o)) => shell::name_and_value(&plain(o.profile_label())),
+            (None, None) => (String::new(), None),
         },
         Item::Option(i) => {
             if let Some((_, pack)) = native(s) {
@@ -372,10 +387,21 @@ fn description(item: Item, s: &Settings, screens: &[PackScreen]) -> String {
         Item::RayTracing => lang::get(
             "Ray tracing for packs that use it: Auto as the pack asks, On always, Off never.",
         ),
-        Item::Profile => classic(s)
-            .and_then(|o| o.comment("profile"))
-            .map(plain)
-            .unwrap_or_else(|| lang::get("Sets many options at once, as the pack groups them.")),
+        Item::Profile => match native(s) {
+            Some((_, pack)) => pack
+                .current_profile()
+                .map(|p| pack.profiles[p].description.clone())
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| {
+                    lang::get("Sets many options at once, as the pack groups them.")
+                }),
+            None => classic(s)
+                .and_then(|o| o.comment("profile"))
+                .map(plain)
+                .unwrap_or_else(|| {
+                    lang::get("Sets many options at once, as the pack groups them.")
+                }),
+        },
         Item::Link(i) => screens
             .get(usize::from(i))
             .map(|s| s.about.clone())
@@ -678,12 +704,22 @@ impl shell::Screen for ShaderScreen {
             }
             // The shell follows a link (`link`).
             Item::Link(_) => Vec::new(),
-            Item::Profile => match s.shader_options.as_mut().filter(|o| o.pack == pack) {
-                Some(o) => {
-                    o.next_profile();
-                    changed
+            Item::Profile => match native {
+                Some(p) => {
+                    self.record_native_saved(&s.shader_packs[p]);
+                    if s.shader_packs[p].step_profile(back) {
+                        changed
+                    } else {
+                        Vec::new()
+                    }
                 }
-                None => Vec::new(),
+                None => match s.shader_options.as_mut().filter(|o| o.pack == pack) {
+                    Some(o) => {
+                        o.next_profile();
+                        changed
+                    }
+                    None => Vec::new(),
+                },
             },
             Item::Reset => match native {
                 Some(p) => {
@@ -882,6 +918,7 @@ mod tests {
             options: Vec::new(),
             values: Vec::new(),
             pages: Vec::new(),
+            profiles: Vec::new(),
             traces: false,
         }
     }

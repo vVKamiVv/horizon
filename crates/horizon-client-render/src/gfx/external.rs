@@ -139,6 +139,15 @@ pub trait ExternalPipeline: Send + std::any::Any {
     }
     /// Where the world pass stops before translucent terrain, for stages that read it.
     fn copy_opaque(&self, _copy: OpaqueCopy<'_>) {}
+    /// Before the world pass, with the world target `run_post` will get: readies the passes
+    /// that draw over the world where it stops before translucent terrain (`run_deferred`).
+    /// Whether it has any.
+    fn prepare_deferred(&mut self, _post: WorldPost<'_>) -> bool {
+        false
+    }
+    /// Where the world pass stops before translucent terrain, after `prepare_deferred` said
+    /// so this frame, before `copy_opaque`: its passes over the world's colour.
+    fn run_deferred(&self, _run: DeferredRun<'_>) {}
     /// Its rain and snow. False when it has none, for the engine's own.
     fn draw_weather(
         &self,
@@ -310,6 +319,9 @@ pub struct ShadowLists<'a> {
     pub sections: SectionLists<'a>,
     /// The frame draws its terrain flat (`sections.flat`'s shadow calls).
     pub flat_frame: bool,
+    /// The frame's `shadow_scene_revision` while the Shadow Cache is on (`shadowCache`): the
+    /// pack may keep its terrain's map while that and the light's view stay as they were.
+    pub cache: Option<(u64, u64)>,
     pub instances: &'a wgpu::Buffer,
     pub indirect: &'a wgpu::Buffer,
     /// The light's first draw, its solid draws and its translucent draws after them.
@@ -356,6 +368,8 @@ pub struct TerrainLayers<'a> {
     pub depth: Option<SolidDepth<'a>>,
     /// The solid layers' second target, which they write beside the world's colour.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// `[material] surface_albedo`'s target, which they write beside `surface`.
+    pub albedo: Option<&'a wgpu::TextureView>,
     /// The layers read the world before translucent terrain: the renderer stops there for
     /// `ExternalPipeline::copy_opaque`.
     pub reads_opaque: bool,
@@ -376,6 +390,15 @@ impl TerrainLayers<'_> {
     pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>) {
         pass.set_bind_group(GROUP, self.frame, &[]);
     }
+}
+
+/// What the renderer hands the pack's deferred passes (`ExternalPipeline::run_deferred`).
+pub struct DeferredRun<'a> {
+    pub device: &'a wgpu::Device,
+    pub encoder: &'a mut wgpu::CommandEncoder,
+    /// The world's scaled colour target, of `size`, which the last pass draws.
+    pub world: &'a wgpu::TextureView,
+    pub size: [u32; 2],
 }
 
 /// What the renderer hands the pack where its world pass stops before translucent terrain
@@ -407,12 +430,33 @@ pub struct DisplacementPrepare<'a, I> {
 pub struct EntityLayers<'a> {
     pub entities: &'a wgpu::RenderPipeline,
     pub retained: &'a wgpu::RenderPipeline,
+    /// The additive glows' (`native_entity::EntityKind::Glow`).
+    pub glows: &'a wgpu::RenderPipeline,
+    /// The dragon's death rays', glows that write depth.
+    pub rays: &'a wgpu::RenderPipeline,
+    /// `entities` writing the colour alone (the same pipeline without `[entity] surface`).
+    pub colour: &'a wgpu::RenderPipeline,
     /// Their group 3: the pack's frame, with this frame's version of the kept resources the
     /// stage reads where it reads any.
     pub frame: &'a wgpu::BindGroup,
     /// `[entity] surface = true`: the surface target both pipelines write beside the colour,
     /// the one the material stage's solid terrain writes.
     pub surface: Option<&'a wgpu::TextureView>,
+    /// The stage names `EntityInput.entity_material`: both pipelines read the entity buffer's
+    /// per-quad ids at `native_entity::QUADS_GROUP` (`EntityQuads`).
+    pub materials: bool,
+}
+
+impl EntityLayers<'_> {
+    /// As drawn after the entities, where the pass has the colour target alone: the hand, the
+    /// translucent items and particles.
+    pub fn colour_only(self) -> Self {
+        Self {
+            entities: self.colour,
+            surface: None,
+            ..self
+        }
+    }
 }
 
 /// A section the grid may draw from this frame: its arena page, the base vertex of its solid
@@ -428,12 +472,14 @@ pub struct Near<'a> {
 }
 
 /// Sets the pipeline of the entity stream's ordinary quads, or of the `retained` block
-/// entities: the `stage`'s with the pack's frame at its group, else Horizon's `own`.
+/// entities: the `stage`'s with the pack's frame at its group (and the per-quad ids, `quads`,
+/// where it reads them), else Horizon's `own`.
 pub(super) fn set_entity_pipeline(
     pass: &mut wgpu::RenderPass<'_>,
     stage: Option<EntityLayers<'_>>,
     own: &wgpu::RenderPipeline,
     retained: bool,
+    quads: Option<&wgpu::BindGroup>,
 ) {
     let Some(stage) = stage else {
         return pass.set_pipeline(own);
@@ -444,6 +490,11 @@ pub(super) fn set_entity_pipeline(
         stage.entities
     });
     pass.set_bind_group(GROUP, stage.frame, &[]);
+    if stage.materials
+        && let Some(quads) = quads
+    {
+        pass.set_bind_group(super::native_entity::QUADS_GROUP, quads, &[]);
+    }
 }
 
 /// What the shadow camera sees of the terrain, for the game's draw lists: its view and

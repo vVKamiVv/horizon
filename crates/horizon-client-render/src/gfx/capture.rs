@@ -552,6 +552,7 @@ impl Scene {
             glowing: &[],
             dynamic_lights: &[],
             colored_lights: &[],
+            dynamic_light_grid: None,
             emissive_layers: &[],
             clouds: f.clouds.as_ref().map(|c| crate::clouds::Input {
                 texture: &c.texture,

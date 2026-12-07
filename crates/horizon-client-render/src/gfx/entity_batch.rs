@@ -1,8 +1,7 @@
 //! Stable entity material grouping with renderer-owned, reusable CPU scratch.
 use super::Vertex;
-use super::native_entity::EntityRuns;
+use super::native_entity::{EntityRuns, with_ray_layer};
 use super::rt::scene::GEOMETRIES;
-use horizon_shader_api::stages::RAY_ENTITY_QUAD;
 
 /// Entity materials by a quad's overlay (`Vertex::layer`), in draw order:
 /// ordinary entities, world text drawn with a depth bias (35,
@@ -20,6 +19,10 @@ use horizon_shader_api::stages::RAY_ENTITY_QUAD;
 /// Sorted still-fluid geometry follows, then the two native world-canvas text materials,
 /// NORMAL and POLYGON_OFFSET. Material storage order is independent of their draw stages.
 const MATERIALS: usize = 16;
+/// The materials a pack's `[entity]` stage draws, its runs' quads taking their kind
+/// (`tag_kinds`): ordinary entities, translucent-layer particles, translucent items and
+/// improved transparency's.
+const STAGED: [usize; 4] = [0, 7, 8, 9];
 pub const TERRAIN_MODEL_SOLID_OVERLAY: u32 = 42;
 pub const TERRAIN_MODEL_CUTOUT_OVERLAY: u32 = 43;
 pub const TERRAIN_MODEL_CUTOUT_MIPPED_OVERLAY: u32 = 44;
@@ -183,6 +186,9 @@ pub(super) struct EntityBatch {
     /// For a native pack's `[entity]` stage (`native_entity.rs`) and the ray scene's entity
     /// layer: the runs of the next `update`'s entities that they take.
     pub(super) kinds: EntityRuns,
+    /// Each quad of `combined`'s `[[entity_materials]]` id as the last `update` left it
+    /// (`EntityRuns::tags`): 0 outside the runs and for the other materials. Empty without runs.
+    pub(super) quad_ids: Vec<u32>,
     /// The ordinary quads, the improved transparency ones and the ray-only ones in `combined`,
     /// as (first quad, quads): the entity layer's geometries (gfx/rt/scene.rs).
     pub(super) ray_ranges: [(u32, u32); GEOMETRIES],
@@ -193,6 +199,11 @@ pub(super) struct EntityBatch {
     pub(super) ray_kinds: EntityRuns,
     /// The last `update`'s `oit`.
     oit: bool,
+    /// Where the last `update` put the first-person hand's vertices in `combined`.
+    hand: std::ops::Range<usize>,
+    /// Where it put the additive quads, and whether `stage_glows` gave them their kind since.
+    additive: std::ops::Range<usize>,
+    pub(super) glows_staged: bool,
 }
 
 impl EntityBatch {
@@ -219,7 +230,7 @@ impl EntityBatch {
         let bits = self.ray_kinds.bits((0..quads.len() as u32).map(|q| q * 4));
         for (quad, bits) in quads.iter().zip(bits) {
             if bits != 0 && matches!(material(quad[0].layer, self.oit), 0 | 9) {
-                let extra = bits | RAY_ENTITY_QUAD;
+                let extra = with_ray_layer(bits);
                 self.combined.extend(quad.iter().map(|v| Vertex {
                     layer: v.layer | extra,
                     ..*v
@@ -338,6 +349,7 @@ impl EntityBatch {
                 }
             }
         }
+        let additive_start = self.combined.len();
         if self.moved_additive == 0 {
             self.combined.extend_from_slice(additive);
         } else {
@@ -347,6 +359,8 @@ impl EntityBatch {
                 }
             }
         }
+        (self.additive, self.glows_staged) = (additive_start..self.combined.len(), false);
+        self.hand = self.combined.len()..self.combined.len() + hand.len();
         self.combined.extend_from_slice(hand);
         self.combined.extend_from_slice(see_through);
         let oit_first: usize = counts[..9].iter().sum();
@@ -354,33 +368,72 @@ impl EntityBatch {
         self.ray_ranges = [(0, counts[0]), (oit_first, counts[9]), (end, 0)]
             .map(|(first, quads)| (first as u32, quads as u32));
         self.oit = oit;
-        self.tag_kinds(oit_first);
+        self.tag_kinds(&counts);
         counts.map(|count| count as u32)
     }
 
-    /// Writes into each ordinary or improved transparency quad's layer the kind of the run of
-    /// `kinds` it is in, and that it is in the ray scene's entity layer (`RAY_ENTITY_QUAD`), and
-    /// forgets the runs: they are one frame's. The other materials' quads take none, in a run
-    /// or not: each has a pipeline of its own, the same with the stage as without (so a
-    /// translucent item an entity holds is Horizon's until items draw through the stage).
-    /// `oit_first` is the first improved transparency quad in `combined`.
-    fn tag_kinds(&mut self, oit_first: usize) {
+    /// After `update`: the hand's quads take its kind, for the entity stage that lights them, and
+    /// the `[[entity_materials]]` ids of `marks` (first vertex in the hand, id; rising): each
+    /// up to the next.
+    pub(super) fn stage_hand(&mut self, marks: &[(u32, u32)]) {
+        let bits = super::native_entity::kind_bits(super::native_entity::EntityKind::Hand);
+        for vertex in &mut self.combined[self.hand.clone()] {
+            vertex.layer |= bits;
+        }
+        if marks.iter().all(|&(_, id)| id == 0) {
+            return;
+        }
+        let quads = self.combined.len() / 4;
+        self.quad_ids.resize(self.quad_ids.len().max(quads), 0);
+        let ends = marks.iter().skip(1).map(|&(at, _)| at as usize);
+        for (&(at, id), end) in marks.iter().zip(ends.chain([self.hand.len()])) {
+            let (start, end) = (self.hand.start + at as usize, self.hand.start + end);
+            if let Some(ids) = self.quad_ids.get_mut(start / 4..end.min(self.hand.end) / 4) {
+                ids.fill(id);
+            }
+        }
+    }
+
+    /// After `update`: the additive quads take the glows' kind, for the entity stage's additive
+    /// pipelines (`EntityLayers::glows`, and `rays` for the dragon's death rays).
+    pub(super) fn stage_glows(&mut self) {
+        let bits = super::native_entity::kind_bits(super::native_entity::EntityKind::Glow);
+        for vertex in &mut self.combined[self.additive.clone()] {
+            vertex.layer |= bits;
+        }
+        self.glows_staged = true;
+    }
+
+    /// Writes into each quad's layer of the materials the stage draws (`STAGED`) the kind of the
+    /// run of `kinds` it is in, and whether it is in the ray scene's entity layer
+    /// (`with_ray_layer`, ordinary and improved transparency's quads only), and forgets the runs: they are one frame's. The other materials'
+    /// quads take none, in a run or not: each has a pipeline of its own, the same with the
+    /// stage as without. `counts` is each material's quads in `combined`, in order.
+    fn tag_kinds(&mut self, counts: &[usize]) {
+        self.quad_ids.clear();
         if self.kinds.is_empty() {
             return;
         }
         let combined = self.combined.as_chunks_mut::<4>().0;
+        self.quad_ids.resize(combined.len(), 0);
         // Each material's quads are together in `combined`, in the order the game drew them.
-        for (material, first) in [(0, 0), (9, oit_first)] {
+        for material in STAGED {
+            let first = counts[..material].iter().sum::<usize>();
             if self.runs[material].is_empty() {
                 continue;
             }
             let quads = self.runs[material]
                 .iter()
                 .flat_map(|&(first, count)| first..first + count);
-            let bits = self.kinds.bits(quads.map(|quad| quad as u32 * 4));
-            for (quad, bits) in combined[first..].iter_mut().zip(bits) {
+            let tags = self.kinds.tags(quads.map(|quad| quad as u32 * 4));
+            let ids = &mut self.quad_ids[first..];
+            for ((quad, (bits, id)), slot) in combined[first..].iter_mut().zip(tags).zip(ids) {
+                *slot = id;
                 if bits != 0 {
-                    let extra = bits | RAY_ENTITY_QUAD;
+                    // The ray scene's entity layer takes the ordinary and improved
+                    // transparency's quads (`ray_ranges`), not the translucent layers'.
+                    let ray = matches!(material, 0 | 9);
+                    let extra = if ray { with_ray_layer(bits) } else { bits };
                     for vertex in quad {
                         vertex.layer |= extra;
                     }
@@ -408,6 +461,63 @@ fn ordinary_vertices_before(vertices: &[Vertex], cut: u32, oit: bool) -> u32 {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    /// The staged hand's quads take the hand's kind, and each held item's id up to the next
+    /// mark (the arm after it 0), beside quads of the batch before it that have none.
+    #[test]
+    fn the_hand_takes_its_items_ids() {
+        use bytemuck::Zeroable;
+        let mut batch = EntityBatch::default();
+        batch.combined = vec![Vertex::zeroed(); 4 * 5];
+        batch.hand = 4..20;
+        batch.stage_hand(&[(0, 0), (4, 7), (12, 0)]);
+        assert_eq!(batch.quad_ids, [0, 0, 7, 7, 0]);
+        let kind = super::super::native_entity::KIND_SHIFT;
+        assert!(batch.combined[4..].iter().all(|v| v.layer >> kind == 4));
+        assert!(batch.combined[..4].iter().all(|v| v.layer == 0));
+        // An arm alone leaves the ids as they were.
+        batch.quad_ids.clear();
+        batch.stage_hand(&[(0, 0)]);
+        assert!(batch.quad_ids.is_empty());
+    }
+
+    /// The additive glows take the stage's glow kind, the dragon's death rays none.
+    #[test]
+    fn glows_take_their_kind_the_rays_too() {
+        let quad = |layer| {
+            [Vertex {
+                layer,
+                ..geometry(1, false)[0]
+            }; 4]
+        };
+        let additive: Vec<_> = [ADDITIVE_PARTICLE_OVERLAY, DRAGON_RAYS_OVERLAY, 2]
+            .into_iter()
+            .flat_map(quad)
+            .collect();
+        let mut batch = EntityBatch::default();
+        batch.update(&quad(0), &additive, &quad(0), &[], false);
+        assert!(!batch.glows_staged);
+        batch.stage_glows();
+        assert!(batch.glows_staged);
+        let kind = |v: &Vertex| v.layer >> super::super::native_entity::KIND_SHIFT;
+        let glows: Vec<u32> = batch.combined[batch.additive.clone()]
+            .iter()
+            .step_by(4)
+            .map(kind)
+            .collect();
+        assert_eq!(glows, [6, 6, 6]);
+        // The entities before and the hand after keep theirs.
+        assert!(
+            batch.combined[..batch.additive.start]
+                .iter()
+                .all(|v| kind(v) == 0)
+        );
+        assert!(
+            batch.combined[batch.additive.end..]
+                .iter()
+                .all(|v| kind(v) == 0)
+        );
+    }
 
     #[test]
     fn ordinary_cuts_skip_shadows_and_text() {

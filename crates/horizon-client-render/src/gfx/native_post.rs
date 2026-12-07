@@ -53,7 +53,14 @@ pub struct Decoder(wgpu::RenderPipeline);
 
 impl Decoder {
     pub(super) fn new(device: &wgpu::Device, linear: bool) -> Self {
+        Self::with_alpha(device, linear, false)
+    }
+
+    /// As `new`, keeping the alpha of what it decodes when `keep_alpha` (the water mirror's,
+    /// 0 where a pack with its own sky leaves the mirror's sky out), else writing 1.
+    pub(super) fn with_alpha(device: &wgpu::Device, linear: bool, keep_alpha: bool) -> Self {
         let read = if linear { "c" } else { "horizon_line_in(c)" };
+        let alpha = if keep_alpha { "t.a" } else { "1.0" };
         let source = line_helpers(false).to_owned()
             + &format!(
                 "@group(0) @binding(0) var horizon_from: texture_2d<f32>;
@@ -61,8 +68,9 @@ impl Decoder {
     return vec4<f32>(vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
 }}
 @fragment fn horizon_fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {{
-    let c = textureLoad(horizon_from, vec2<i32>(p.xy), 0).rgb;
-    return vec4<f32>({read}, 1.0);
+    let t = textureLoad(horizon_from, vec2<i32>(p.xy), 0);
+    let c = t.rgb;
+    return vec4<f32>({read}, {alpha});
 }}
 "
             );
@@ -255,6 +263,8 @@ enum Writes {
     Kept(usize),
     /// The chain's picture, at the window's size: the last pass.
     Picture,
+    /// The world's picture, of this format, before translucent terrain: the last deferred pass.
+    World(wgpu::TextureFormat),
 }
 
 /// A post pass's target, and the chain's picture it reads as `previous` (the world's for
@@ -265,32 +275,73 @@ struct PassPlan {
     reads: Option<usize>,
 }
 
-/// The passes' plan for `outputs` (where each pass's `[[post]] output` draws): the chain's
-/// passes write its targets in turn, each reading what the one before wrote; a pass with an
-/// output writes that and reads the chain's picture, which goes on past it.
-fn plan(outputs: &[Option<Writes>]) -> Vec<PassPlan> {
-    let mut current = None;
-    outputs
-        .iter()
-        .enumerate()
-        .map(|(i, output)| {
-            let reads = current;
-            let writes = match output {
-                _ if i + 1 == outputs.len() => Writes::Picture,
-                Some(w) => *w,
-                None => {
-                    let slot = usize::from(current == Some(0));
-                    current = Some(slot);
-                    Writes::Chain(slot)
-                }
-            };
-            PassPlan { writes, reads }
-        })
-        .collect()
+/// The passes' plan for `outputs` (where each pass's `[[post]] output` draws), the first
+/// `deferred` of them before translucent terrain: the chain's passes write its targets in turn,
+/// each reading what the one before wrote; a pass with an output writes that and reads the
+/// chain's picture, which goes on past it. The last deferred pass draws the `world`'s picture,
+/// the last of all the picture; the first after the deferred ones reads the world afresh. A
+/// pass not `on` (`[[post]] when`) draws nowhere, and the chain goes on past it.
+fn plan(
+    outputs: &[Option<Writes>],
+    on: &[bool],
+    deferred: usize,
+    world: wgpu::TextureFormat,
+) -> Vec<PassPlan> {
+    fn part(outputs: &[Option<Writes>], on: &[bool], last: Writes) -> Vec<PassPlan> {
+        let mut current = None;
+        outputs
+            .iter()
+            .zip(on)
+            .enumerate()
+            .map(|(i, (output, on))| {
+                let reads = current;
+                let writes = match output {
+                    _ if i + 1 == outputs.len() => last,
+                    Some(w) => *w,
+                    None if !on => Writes::Chain(0),
+                    None => {
+                        let slot = usize::from(current == Some(0));
+                        current = Some(slot);
+                        Writes::Chain(slot)
+                    }
+                };
+                PassPlan { writes, reads }
+            })
+            .collect()
+    }
+    let (before, after) = outputs.split_at(deferred);
+    let (on_before, on_after) = on.split_at(deferred);
+    let mut plan = part(before, on_before, Writes::World(world));
+    plan.extend(part(after, on_after, Writes::Picture));
+    plan
+}
+
+/// Rebuilds the last deferred pass `stage` to draw the world's picture (`POST_ENTRIES_WORLD`),
+/// encoded as a frame of `linear` light holds it, against the scene too where it has one.
+pub(super) fn draws_world(stage: &mut CheckedStage, linear: bool) -> Result<(), String> {
+    let entries = line_helpers(linear).to_owned() + horizon_shader_api::stages::POST_ENTRIES_WORLD;
+    let file = stage.file.clone();
+    let parse = |source: &str| {
+        let text = format!("{source}{entries}");
+        naga::front::wgsl::parse_str(&text)
+            .map_err(|e| format!("{file}: {}", e.emit_to_string(&text)))
+    };
+    let module = parse(&stage.source)?;
+    let flags = naga::valid::ValidationFlags::all();
+    stage.info = naga::valid::Validator::new(flags, naga::valid::Capabilities::all())
+        .validate(&module)
+        .map_err(|e| format!("{file}: {}", e.emit_to_string(&stage.source)))?;
+    stage.module = module;
+    if stage.scene.is_some()
+        && let Some(source) = &stage.scene_source
+    {
+        stage.scene = Some(parse(source)?);
+    }
+    Ok(())
 }
 
 /// A pack target's size: `scale` of the world's `size`, at least a texel.
-fn scaled(size: [u32; 2], scale: f32) -> [u32; 2] {
+pub(super) fn scaled(size: [u32; 2], scale: f32) -> [u32; 2] {
     size.map(|s| ((s as f32 * scale).ceil() as u32).max(1))
 }
 
@@ -304,10 +355,14 @@ pub struct NativePost {
     trace: Option<trace::NativeTrace>,
     traced: Option<u64>,
     /// The pack's textures.
-    textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    textures: Vec<PackTextureGpu>,
+    /// The shadow map's `[shadow] data` targets.
+    shadow_data: Vec<wgpu::TextureView>,
     frame: wgpu::Buffer,
     /// The depth and color before translucent terrain, for a pack with `post_opaque`.
     opaque: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// `[material] surface_albedo`'s target, `scene_albedo`, for a pack with the key.
+    albedo: Option<wgpu::TextureView>,
     linear: wgpu::Sampler,
     nearest: wgpu::Sampler,
     /// Two targets of the world's size, written in turn (none with a single pass).
@@ -326,6 +381,8 @@ pub struct NativePost {
     groups: Option<(WorldViews, Vec<wgpu::BindGroup>)>,
     /// What each pass writes and reads (`[[post]] output`).
     plan: Vec<PassPlan>,
+    /// Whether each pass draws: false where its `[[post]] when` option is off.
+    on: Vec<bool>,
     /// The pack's targets' scales (`Manifest::post_targets`), and their views for the world's
     /// size.
     scales: Vec<f32>,
@@ -338,6 +395,19 @@ pub struct NativePost {
     display: Display,
     /// `tonemap_lets_taa_upscale` of its `[tonemap]`.
     upscalable: bool,
+    /// How many of `passes` are deferred (`Manifest::deferred_passes`), first in it.
+    deferred: usize,
+    /// `prepare_deferred` started this frame's kept resources, which `run_chain` then doesn't.
+    began: bool,
+    /// The stamps `prepare_deferred` took for the deferred passes in a timed frame.
+    stamps: Option<super::pack_timing::Reserved>,
+}
+
+/// Where `NativePost::draw`'s passes take their timestamps: the frame's timing, lent, or the
+/// stamps it took for passes recorded while it is shared (`run_deferred`), by pass.
+enum Timed<'t> {
+    Live(&'t mut super::pack_timing::PassTiming),
+    Reserved(&'t super::pack_timing::PassTiming, &'t [Option<u32>]),
 }
 
 /// The `frame` every stage of a pack reads (group 3, binding 0), written once a frame, and
@@ -346,13 +416,16 @@ pub struct NativeFrame {
     /// The solid terrain's second target, the post stage's `scene_surface`.
     surface: wgpu::Texture,
     pub surface_view: wgpu::TextureView,
+    /// `[material] surface_albedo`'s target beside it, the post stage's `scene_albedo`.
+    albedo: wgpu::Texture,
+    pub albedo_view: wgpu::TextureView,
     pub(super) buffer: wgpu::Buffer,
     /// Group 3 of the sky and material stages, and its entries (a material stage that traces
     /// joins them with the scene's).
     pub layout: wgpu::BindGroupLayout,
     entries: Vec<wgpu::BindGroupLayoutEntry>,
     /// The pack's `[[textures]]` and their samplers, bound for every stage.
-    pub textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+    pub textures: Vec<PackTextureGpu>,
     /// The colour of block light around the camera (`[[lights]]`), bindings 9 and 10.
     pub block_light: super::block_light::BlockLight,
     /// The light sources a `[ray_tracing]` pack's rays aim at, where its files name them
@@ -368,6 +441,9 @@ pub struct NativeFrame {
     /// The resource packs' LabPBR maps (bindings 12 and 13: normals, specular), a blank 1x1
     /// without them.
     pub(super) pbr: [wgpu::TextureView; 2],
+    /// The shared atlas's LabPBR paged maps (bindings 64 and 65), for an entity stage that reads
+    /// them (`set_entity_maps`); none otherwise, and the layout has no such bindings.
+    entity_maps: Option<[wgpu::TextureView; 2]>,
     /// The material stage's `reflection` (binding 1): this frame's water mirror, else
     /// `blank`; and its sampler (binding 2).
     reflection: wgpu::TextureView,
@@ -378,6 +454,10 @@ pub struct NativeFrame {
     shadow_camera: Option<horizon_shaders::Shadow>,
     /// `[sky] sun_path_rotation`, degrees: the tilt of the sun's and moon's path.
     sun_path_rotation: f32,
+    /// `[sky] moon_period`, days, while its option is on: the pack's moon keeps its own orbit.
+    moon_period: Option<f32>,
+    /// This frame's `shadow_view_proj` (`write`), the Shadow Cache's key.
+    pub(super) shadow_view_proj: [[f32; 4]; 4],
     /// Whether the pack's material reads `reflection` (`NativePack::new`): else no mirror
     /// is drawn and `has_reflection` stays 0.
     pub reflects: bool,
@@ -410,6 +490,9 @@ pub struct NativeFrame {
     /// the decoding copy and the mirror it decoded (`linear_mirror`).
     pub linear: bool,
     pub decoder: Decoder,
+    /// The mirror's: as `decoder`, keeping its alpha; made on the mirror's first frame, so a pack
+    /// without one makes no pipeline for it.
+    mirror_decoder: Option<Decoder>,
     mirror: Option<wgpu::TextureView>,
 }
 
@@ -472,9 +555,35 @@ fn frame_entry(visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-/// The size of the water mirror for a world of `size`: half of it.
+/// The size of the water mirror for a world of `size`: half of it, its longer side at most
+/// `MIRROR_MAX` (a supersampled world's mirror would cost as much as the world itself, and the
+/// waves blur it anyway).
 pub fn reflection_size(size: [u32; 2]) -> [u32; 2] {
-    size.map(|s| s.div_ceil(2).max(1))
+    let half = size.map(|s| s.div_ceil(2).max(1));
+    let long = half[0].max(half[1]);
+    if long <= MIRROR_MAX {
+        return half;
+    }
+    half.map(|s| ((u64::from(s) * u64::from(MIRROR_MAX)).div_ceil(u64::from(long)) as u32).max(1))
+}
+
+/// The longest side of the water mirror, in pixels: half of a 4K world at 100%.
+const MIRROR_MAX: u32 = 1920;
+
+#[cfg(test)]
+mod reflection_size_tests {
+    use super::reflection_size;
+
+    #[test]
+    fn the_mirror_is_half_the_world_up_to_1920_wide() {
+        assert_eq!(reflection_size([3840, 2160]), [1920, 1080]);
+        assert_eq!(reflection_size([1921, 1081]), [961, 541]);
+        // a world at 200% of a 4K window: the mirror stays at half of 4K
+        assert_eq!(reflection_size([7680, 4320]), [1920, 1080]);
+        // a tall window caps its height
+        assert_eq!(reflection_size([2000, 8000]), [480, 1920]);
+        assert_eq!(reflection_size([0, 0]), [1, 1]);
+    }
 }
 
 /// Seconds between frames past which the last one is forgotten (`NativeFrame::write`).
@@ -496,7 +605,7 @@ impl NativeFrame {
     pub fn new(
         device: &wgpu::Device,
         shadow: Option<&horizon_shader_api::manifest::Shadow>,
-        textures: Vec<(wgpu::TextureView, wgpu::Sampler)>,
+        textures: Vec<PackTextureGpu>,
         lights: super::block_light::LightTable,
         pbr: Option<&[wgpu::Texture; 2]>,
         linear: bool,
@@ -541,15 +650,28 @@ impl NativeFrame {
                 },
                 count: None,
             },
+            // `dynamic_light_volume`, under `[frame] dynamic_lights`.
+            wgpu::BindGroupLayoutEntry {
+                binding: horizon_shader_api::stages::DYNAMIC_LIGHT_BINDING,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ];
         entries.extend(block_light_entries);
-        entries.extend(pack_texture_entries(textures.len()));
+        entries.extend(pack_texture_entries(&textures));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Native shader pack frame"),
             entries: &entries,
         });
         let surface = surface_target(device, [1, 1]);
         let surface_view = surface.create_view(&Default::default());
+        let albedo = albedo_target(device, [1, 1]);
+        let albedo_view = albedo.create_view(&Default::default());
         let opaque_depth = depth_copy(device, [1, 1]);
         let opaque_color = color_copy(device, [1, 1]);
         let blank = copy_target(
@@ -604,6 +726,7 @@ impl NativeFrame {
             &textures,
             &block_light,
             &pbr,
+            None,
             &[],
         );
         Self {
@@ -611,12 +734,15 @@ impl NativeFrame {
             block_light,
             ray_lights: None,
             pbr,
+            entity_maps: None,
             buffer,
             layout,
             entries,
             group,
             surface,
             surface_view,
+            albedo,
+            albedo_view,
             opaque_depth,
             opaque_color,
             reflection: blank.clone(),
@@ -625,10 +751,13 @@ impl NativeFrame {
             shadow_map,
             shadow_camera: shadow.map(super::native_shadow::camera),
             sun_path_rotation: 0.0,
+            moon_period: None,
+            shadow_view_proj: [[0.0; 4]; 4],
             reflects: false,
             reads_opaque: false,
             linear,
             decoder: Decoder::new(device, linear),
+            mirror_decoder: None,
             mirror: None,
             last: None,
             eye: [f32::NAN; 4],
@@ -653,12 +782,20 @@ impl NativeFrame {
         }
     }
 
+    /// Moves the moon onto its own orbit of `days` (`[sky] moon_period`; none: Minecraft's
+    /// moon): `moon_direction`, and the shadow camera and light by night.
+    pub fn set_moon_period(&mut self, days: Option<f32>) {
+        self.moon_period = days;
+    }
+
     /// What the shadow camera sees this frame, for the renderer's shadow lists.
     pub fn shadow_view(&self, frame: &Frame) -> Option<super::external::ShadowView> {
         let camera = self.shadow_camera.as_ref()?;
+        let moon = moon_angle(frame, self.moon_period);
+        let light = super::pack_uniforms::native_light(frame, camera, moon);
         Some(super::external::ShadowView {
-            cull: super::pack_uniforms::shadow_culling(frame, camera),
-            light: super::pack_uniforms::shadow_light(frame, camera),
+            cull: super::pack_uniforms::shadow_culling_at(light, frame.camera, camera),
+            light,
             // The light's box culls: on the ground it reaches further than `distance` along
             // the sun's azimuth while the sun is low.
             distance: None,
@@ -676,9 +813,10 @@ impl NativeFrame {
         (reflection, sampler): (&wgpu::TextureView, &wgpu::Sampler),
         shadow: &super::native_shadow::ShadowMap,
         (opaque_depth, opaque_color): (&wgpu::Texture, &wgpu::Texture),
-        textures: &[(wgpu::TextureView, wgpu::Sampler)],
+        textures: &[PackTextureGpu],
         block_light: &super::block_light::BlockLight,
         pbr: &[wgpu::TextureView; 2],
+        entity_maps: Option<&[wgpu::TextureView; 2]>,
         scene: &[wgpu::BindGroupEntry<'_>],
     ) -> wgpu::BindGroup {
         let opaque_depth = opaque_depth.create_view(&Default::default());
@@ -738,8 +876,21 @@ impl NativeFrame {
                 binding: 10,
                 resource: block_light.grid.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: horizon_shader_api::stages::DYNAMIC_LIGHT_BINDING,
+                resource: wgpu::BindingResource::TextureView(&block_light.dynamic_view),
+            },
         ]);
+        entries.extend(shadow_data_group_entries(&shadow.data));
         entries.extend(pack_texture_group_entries(textures));
+        if let Some(maps) = entity_maps {
+            entries.extend(ENTITY_MAP_BINDINGS.into_iter().zip(maps).map(|(binding, view)| {
+                wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                }
+            }));
+        }
         entries.extend_from_slice(scene);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Native shader pack frame"),
@@ -768,14 +919,25 @@ impl NativeFrame {
         if depth_fits && color_fits {
             return false;
         }
-        if !color_fits {
-            self.opaque_color = color_copy(device, color_size);
+        // Each under `made`: without room the old copy stays, the frame that can't copy into it
+        // is given up, and the next tries again. A texture that failed, kept at the right
+        // size, would never be made again and would fail every bind group after (#26).
+        use super::frame_targets::{Kind, made};
+        let mut changed = false;
+        if !color_fits
+            && let Some(copy) = made(device, Kind::Pack, || color_copy(device, color_size))
+        {
+            self.opaque_color = copy;
+            changed = true;
         }
-        if !depth_fits {
-            self.opaque_depth = depth_copy(device, size);
+        if !depth_fits && let Some(copy) = made(device, Kind::Pack, || depth_copy(device, size)) {
+            self.opaque_depth = copy;
+            changed = true;
         }
-        self.regroup(device);
-        true
+        if changed {
+            self.regroup(device);
+        }
+        changed
     }
 
     fn opaque_views(&self) -> (wgpu::TextureView, wgpu::TextureView) {
@@ -814,19 +976,54 @@ impl NativeFrame {
         let size = [view.texture().width(), view.texture().height()];
         let fits = |m: &wgpu::TextureView| [m.texture().width(), m.texture().height()] == size;
         if !self.mirror.as_ref().is_some_and(fits) {
-            self.mirror = Some(intermediate(device, "Water mirror, linear", size));
+            // Under `made`, as `fit_opaque`'s: without room the water has no reflection this frame.
+            let made =
+                super::frame_targets::made(device, super::frame_targets::Kind::Mirror, || {
+                    intermediate(device, "Water mirror, linear", size)
+                });
+            let Some(mirror) = made else {
+                self.mirror = None;
+                return self.blank.clone();
+            };
+            self.mirror = Some(mirror);
         }
         let mirror = self.mirror.clone().unwrap();
-        self.decoder.run(device, encoder, &view, &mirror);
+        let linear = self.linear;
+        let decoder =
+            (self.mirror_decoder).get_or_insert_with(|| Decoder::with_alpha(device, linear, true));
+        decoder.run(device, encoder, &view, &mirror);
         mirror
     }
 
     /// Sizes the surface target: the world's while a material stage writes it, else a blank.
     pub fn fit_surface(&mut self, device: &wgpu::Device, size: [u32; 2]) {
-        if [self.surface.width(), self.surface.height()] != size {
-            self.surface = surface_target(device, size);
-            self.surface_view = self.surface.create_view(&Default::default());
+        // Under `made`, as `fit_opaque`'s: without room the old target stays and the frame that
+        // can't draw into it is given up.
+        if [self.surface.width(), self.surface.height()] != size
+            && let Some(surface) =
+                super::frame_targets::made(device, super::frame_targets::Kind::Pack, || {
+                    surface_target(device, size)
+                })
+        {
+            self.surface_view = surface.create_view(&Default::default());
+            self.surface = surface;
         }
+    }
+
+    /// Sizes `[material] surface_albedo`'s target as `fit_surface` does the surface's; true
+    /// where it was made again, so the post groups binding the old one go.
+    pub fn fit_albedo(&mut self, device: &wgpu::Device, size: [u32; 2]) -> bool {
+        if [self.albedo.width(), self.albedo.height()] == size {
+            return false;
+        }
+        let Some(albedo) = super::frame_targets::made(device, super::frame_targets::Kind::Pack, || {
+            albedo_target(device, size)
+        }) else {
+            return false;
+        };
+        self.albedo_view = albedo.create_view(&Default::default());
+        self.albedo = albedo;
+        true
     }
 
     /// Binds `view` as this frame's `reflection` (`None`: the blank). The mirror is drawn
@@ -839,9 +1036,82 @@ impl NativeFrame {
         }
     }
 
+    /// The entity LabPBR maps the frame's group binds (`set_entity_maps`), if any.
+    pub(in crate::gfx) fn entity_maps(&self) -> Option<&[wgpu::TextureView; 2]> {
+        self.entity_maps.as_ref()
+    }
+
     /// Group 3's layout entries (`layout`), which a material stage's own layouts start with.
     pub(in crate::gfx) fn entries(&self) -> &[wgpu::BindGroupLayoutEntry] {
         &self.entries
+    }
+
+    /// Makes the shadow map's `[shadow] data` targets and binds them (`shadow_data0`, ...), before
+    /// any stage is built against the frame's layout.
+    pub fn set_shadow_data(
+        &mut self,
+        device: &wgpu::Device,
+        data: &[horizon_shader_api::manifest::ShadowData],
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        let formats: Vec<_> = (data.iter())
+            .map(|&d| super::native_shadow::data_format(d))
+            .collect();
+        self.shadow_map.set_data(device, &formats);
+        self.entries.extend(shadow_data_entries(data.len()));
+        self.layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Native shader pack frame"),
+            entries: &self.entries,
+        });
+        self.regroup(device);
+    }
+
+    /// Binds the shared atlas's LabPBR paged maps `maps` (normals, specular) at bindings 64 and
+    /// 65, for an entity stage that names `entity_normal_map` or `entity_specular_map`, before
+    /// any stage is built against the frame's layout. A missing map reads as a 1x1 texture of
+    /// its default (`paged_maps.rs`: a map narrower than a page is its default).
+    pub fn set_entity_maps(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        maps: [Option<&wgpu::Texture>; 2],
+    ) {
+        use wgpu::util::DeviceExt;
+        let defaults = [crate::sprites::FLAT_NORMAL, crate::sprites::NO_SPECULAR];
+        let views = [0, 1].map(|kind| match maps[kind] {
+            Some(map) => map.create_view(&Default::default()),
+            None => device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("Native shader pack entity LabPBR (none)"),
+                        size: wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &defaults[kind],
+                )
+                .create_view(&Default::default()),
+        });
+        let unfiltered = wgpu::TextureSampleType::Float { filterable: false };
+        self.entries.extend(ENTITY_MAP_BINDINGS.map(|b| texture_entry(b, unfiltered)));
+        self.layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Native shader pack frame"),
+            entries: &self.entries,
+        });
+        self.entity_maps = Some(views);
+        self.regroup(device);
     }
 
     fn regroup(&mut self, device: &wgpu::Device) {
@@ -855,6 +1125,7 @@ impl NativeFrame {
             &self.textures,
             &self.block_light,
             &self.pbr,
+            self.entity_maps.as_ref(),
             &[],
         );
     }
@@ -870,6 +1141,9 @@ impl NativeFrame {
     ) {
         let inputs = self.next_inputs(frame, size, display);
         queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&inputs));
+        if let Some(cells) = frame.dynamic_light_grid {
+            self.block_light.write_dynamic(queue, cells);
+        }
     }
 
     /// This frame's inputs, moving the eased values and the frame count on.
@@ -903,9 +1177,10 @@ impl NativeFrame {
         let since = step.unwrap_or_else(|| self.wetness.1.map_or(0.0, |t| (now - t).as_secs_f32()));
         self.wetness = (wetness(self.wetness.0, frame.pack.rain, since), Some(now));
         let shadow = self.shadow_camera.as_ref();
-        let tilt = self.sun_path_rotation;
-        let mut inputs = frame_inputs(frame, size, self.lens, seconds, index, shadow, tilt);
+        let sky = (self.sun_path_rotation, self.moon_period);
+        let mut inputs = frame_inputs(frame, size, self.lens, seconds, index, shadow, sky);
         inputs.wetness = self.wetness.0;
+        self.shadow_view_proj = inputs.shadow_view_proj;
         inputs.full_lightmap = self.full_lightmap;
         inputs.jitter = self.jitter;
         if let Some(distance) = self.ray_distance {
@@ -1014,6 +1289,24 @@ pub fn present_constants<'a>(
         .collect()
 }
 
+/// `[material] surface_albedo`'s target of `size`, drawn and read.
+fn albedo_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Native shader pack albedo"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: super::native_material::ALBEDO_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
 /// The solid terrain's surface target of `size`, drawn and read.
 fn surface_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
@@ -1031,6 +1324,12 @@ fn surface_target(device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
         view_formats: &[],
     })
 }
+
+/// Where the entity stage reads the shared atlas's LabPBR paged maps (`set_entity_maps`).
+const ENTITY_MAP_BINDINGS: [u32; 2] = [
+    horizon_shader_api::stages::ENTITY_NORMALS_BINDING,
+    horizon_shader_api::stages::ENTITY_SPECULAR_BINDING,
+];
 
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -1164,7 +1463,11 @@ impl NativePost {
         use super::native_pack::BuildError;
         use std::sync::atomic::Ordering;
         let targets = manifest.post_targets();
-        let plan = plan(&kept::outputs(manifest, &targets));
+        let deferred = manifest.deferred_passes();
+        let on: Vec<bool> = (manifest.post.iter().filter(|p| !p.compute))
+            .map(|p| super::native_pack::option_on(constants, p.when.as_ref()))
+            .collect();
+        let plan = plan(&kept::outputs(manifest, &targets), &on, deferred, format);
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let mut entries = vec![
             frame_entry(wgpu::ShaderStages::FRAGMENT),
@@ -1185,7 +1488,14 @@ impl NativePost {
                 texture_entry(POST_OPAQUE_COLOR_BINDING, float),
             ]);
         }
-        entries.extend(pack_texture_entries(frame.textures.len()));
+        if manifest.surface_albedo {
+            entries.push(texture_entry(
+                horizon_shader_api::stages::POST_ALBEDO_BINDING,
+                wgpu::TextureSampleType::Uint,
+            ));
+        }
+        entries.extend(shadow_data_entries(frame.shadow_map.data.len()));
+        entries.extend(pack_texture_entries(&frame.textures));
         entries
             .extend((0..targets.len() as u32).map(|j| {
                 texture_entry(horizon_shader_api::stages::POST_TARGET_BINDING + j, float)
@@ -1269,8 +1579,10 @@ impl NativePost {
             trace: None,
             traced: None,
             textures: frame.textures.clone(),
+            shadow_data: frame.shadow_map.data.clone(),
             frame: frame.buffer.clone(),
             opaque: manifest.post_opaque.then(|| frame.opaque_views()),
+            albedo: manifest.surface_albedo.then(|| frame.albedo_view.clone()),
             shadow: (
                 frame.shadow_map.view.clone(),
                 frame.shadow_map.sampler.clone(),
@@ -1285,10 +1597,14 @@ impl NativePost {
             scales: targets.iter().map(|t| t.1).collect(),
             named: None,
             plan,
+            on,
             kept,
             format,
             display,
             upscalable: tonemap_lets_taa_upscale(tonemap),
+            deferred,
+            began: false,
+            stamps: None,
         })
     }
 
@@ -1325,6 +1641,14 @@ impl NativePost {
         self.groups = None;
     }
 
+    /// `[material] surface_albedo`'s target was made again: the groups binding the old one go.
+    pub(super) fn refresh_albedo(&mut self, frame: &NativeFrame) {
+        if self.albedo.is_some() {
+            self.albedo = Some(frame.albedo_view.clone());
+            self.groups = None;
+        }
+    }
+
     /// The world targets were resized. Drop post groups which still bind the old copies.
     pub(super) fn refresh_opaque(&mut self, frame: &NativeFrame) {
         if self.opaque.is_some() {
@@ -1333,7 +1657,29 @@ impl NativePost {
         }
     }
 
+    /// Makes what the chain draws into and its groups (`make`), where they are missing or of
+    /// another size. Without the video memory for them, all of it is dropped and the chain draws
+    /// nothing this frame: kept, a texture that found no room would leave its groups invalid, and
+    /// a later frame binding them would panic (HORIZON-ISSUES #26). A later frame makes them again.
     fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
+        size: [u32; 2],
+        display: [u32; 2],
+        window: [u32; 2],
+        scene: Option<&trace::Traced<'_>>,
+    ) {
+        let made = super::frame_targets::made(device, super::frame_targets::Kind::Pack, || {
+            self.make(device, world, size, display, window, scene)
+        });
+        if made.is_none() {
+            (self.display.scene, self.display.picture) = (None, None);
+            (self.named, self.targets, self.groups) = (None, None, None);
+        }
+    }
+
+    fn make(
         &mut self,
         device: &wgpu::Device,
         world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
@@ -1499,6 +1845,13 @@ impl NativePost {
                     },
                 ]);
             }
+            if let Some(albedo) = &self.albedo {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: horizon_shader_api::stages::POST_ALBEDO_BINDING,
+                    resource: wgpu::BindingResource::TextureView(albedo),
+                });
+            }
+            entries.extend(shadow_data_group_entries(&self.shadow_data));
             entries.extend(pack_texture_group_entries(&self.textures));
             // The pack's targets, a blank one in place of the one this pass writes.
             if let Some((_, views)) = &self.named {
@@ -1589,11 +1942,75 @@ impl NativePost {
         mut timing: Option<&mut super::pack_timing::PassTiming>,
         scene: Option<&trace::Traced<'_>>,
     ) {
-        self.begin_kept(device, encoder, size);
+        if !std::mem::take(&mut self.began) {
+            self.begin_kept(device, encoder, size);
+        }
         self.prepare(device, world, size, display, window, scene);
         if let Some(t) = timing.as_deref_mut() {
             t.mark(device, encoder, (world.0, self.format));
         }
+        let all = self.deferred..self.passes.len();
+        self.draw(device, encoder, world.0, all, size, timing.map(Timed::Live));
+    }
+
+    /// Before the world draws, for a chain with deferred passes: starts the frame's kept
+    /// resources and makes the groups for the world target `world` (as `run_chain`'s), so
+    /// `run_deferred` only draws. Whether there are deferred passes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_deferred(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        world: (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
+        size: [u32; 2],
+        display: [u32; 2],
+        window: [u32; 2],
+        scene: Option<&trace::Traced<'_>>,
+        timing: Option<&mut super::pack_timing::PassTiming>,
+    ) -> bool {
+        if self.deferred == 0 {
+            return false;
+        }
+        self.begin_kept(device, encoder, size);
+        self.began = true;
+        self.prepare(device, world, size, display, window, scene);
+        // The passes' stamps, taken now: `run_deferred` gets the timing shared.
+        let names: Vec<&str> = (self.passes[..self.deferred].iter())
+            .map(|(label, _)| label.as_str())
+            .collect();
+        self.stamps = timing.and_then(|t| t.reserve(device, self.format, &names));
+        true
+    }
+
+    /// The deferred passes over the world's colour `world`, of `size`, where the world stops
+    /// before translucent terrain, the last onto it, after `prepare_deferred` this frame: in a
+    /// timed frame, after a mark on the world and with the stamps `prepare_deferred` took.
+    pub(super) fn run_deferred(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &wgpu::TextureView,
+        size: [u32; 2],
+        timing: Option<&super::pack_timing::PassTiming>,
+    ) {
+        let timed = timing.zip(self.stamps.as_ref()).map(|(t, stamps)| {
+            t.draw_mark(encoder, world, stamps.mark);
+            Timed::Reserved(t, &stamps.passes)
+        });
+        self.draw(device, encoder, world, 0..self.deferred, size, timed);
+    }
+
+    /// Decodes the world's colour `world` into `scene_color` and runs the passes `range` of the
+    /// chain over it at `size`, each with the compute passes before it.
+    fn draw(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        world: &wgpu::TextureView,
+        range: std::ops::Range<usize>,
+        size: [u32; 2],
+        mut timing: Option<Timed<'_>>,
+    ) {
         if self.passes.is_empty() {
             return;
         }
@@ -1605,17 +2022,25 @@ impl NativePost {
         let (Some((_, scene)), Some((_, passes))) = (&d.scene, groups.split_last()) else {
             return;
         };
-        d.decoder.run(device, encoder, world.0, scene);
-        for (i, ((label, pipeline), group)) in self.passes.iter().zip(passes).enumerate() {
+        d.decoder.run(device, encoder, world, scene);
+        let drawn = self.passes.iter().zip(passes).enumerate();
+        for (i, ((label, pipeline), group)) in drawn.filter(|(i, _)| range.contains(i)) {
             let computes = self.trace.as_ref().filter(|_| self.traced.is_some());
             let traced = computes.map(|t| t.computes.as_slice());
-            let timed = timing.as_deref_mut();
+            let timed = match &mut timing {
+                Some(Timed::Live(t)) => Some(&mut **t),
+                _ => None,
+            };
             kept::dispatch(&self.kept, encoder, (passes, traced), i, size, timed);
+            if !self.on[i] {
+                continue;
+            }
             let view = match (self.plan[i].writes, &self.targets, &self.named, &d.picture) {
                 (Writes::Chain(slot), Some((_, t)), _, _) => &t[slot],
                 (Writes::Target(j), _, Some((_, n)), _) => &n[j],
                 (Writes::Kept(r), ..) => kept::output(&self.kept, r),
                 (Writes::Picture, _, _, Some((_, picture))) => picture,
+                (Writes::World(_), ..) => world,
                 _ => unreachable!("`prepare` makes each pass's target"),
             };
             let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -1623,14 +2048,24 @@ impl NativePost {
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    // the world stays where the last deferred pass discards
+                    load: match self.plan[i].writes {
+                        Writes::World(_) => wgpu::LoadOp::Load,
+                        _ => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &attachments,
-                timestamp_writes: timing.as_deref_mut().and_then(|t| t.writes(label)),
+                timestamp_writes: match &mut timing {
+                    Some(Timed::Live(t)) => t.writes(label),
+                    Some(Timed::Reserved(t, stamps)) => {
+                        stamps.get(i).copied().flatten().map(|s| t.stamped(s))
+                    }
+                    None => None,
+                },
                 ..Default::default()
             });
             pass.set_pipeline(match (&self.trace, self.traced) {
@@ -1704,7 +2139,8 @@ fn wetness(wetness: f32, rain: f32, dt: f32) -> f32 {
 /// for a world of `size` drawn through `lens` (`FrameStart::projection`). The lens is the
 /// renderer's own, not one made again from `size`: the world's size is the window's scaled
 /// and rounded, so its aspect can differ from the window's, which the world is drawn with.
-/// `tilt` is the pack's `[sky] sun_path_rotation` in degrees.
+/// `tilt` is the pack's `[sky] sun_path_rotation` in degrees, `moon_period` its `[sky]
+/// moon_period` in days.
 pub fn frame_inputs(
     frame: &Frame,
     size: [u32; 2],
@@ -1712,8 +2148,10 @@ pub fn frame_inputs(
     seconds: f32,
     index: u32,
     shadow: Option<&horizon_shaders::Shadow>,
-    tilt: f32,
+    (tilt, moon_period): (f32, Option<f32>),
 ) -> FrameInputs {
+    let moon = moon_angle(frame, moon_period);
+    let block = frame.camera.floor();
     let view = crate::camera::view_matrix(frame.yaw, frame.pitch);
     let projection = lens * frame.bob * frame.spin;
     // A celestial body's direction at `angle` degrees (SkyRenderer: Y -90°, then X by the
@@ -1730,6 +2168,15 @@ pub fn frame_inputs(
     // The two terms terrain.wgsl's `apply_fog` takes the larger of, as the renderer has them.
     let (_, fog) = super::fog_uniform(frame);
     let pack = &frame.pack;
+    let status = pack.status;
+    // Iris's vitals: 0..1 in survival and adventure, -1 in creative and spectator.
+    let vital = |v: f32| {
+        if status.survival {
+            v.clamp(0.0, 1.0)
+        } else {
+            -1.0
+        }
+    };
     let level = |l: i32| l as f32 / 15.0;
     let m = |m: Mat4| m.to_cols_array_2d();
     FrameInputs {
@@ -1741,7 +2188,7 @@ pub fn frame_inputs(
         time: seconds,
         sun_direction: body(frame.sky.sun_angle).to_array(),
         day_time: pack.day_time.rem_euclid(24000) as f32 / 24000.0,
-        moon_direction: body(frame.sky.moon_angle).to_array(),
+        moon_direction: body(moon).to_array(),
         game_time: frame.shader_game_time,
         sky_color: frame.sky.sky_color,
         rain: pack.rain,
@@ -1757,13 +2204,7 @@ pub fn frame_inputs(
         darkness: frame.darkness.1.clamp(0.0, 1.0),
         brightness: pack.brightness,
         eye_in: pack.eye_in as u32,
-        dimension: if frame.end_sky {
-            1
-        } else if frame.nether_lighting {
-            -1
-        } else {
-            0
-        },
+        dimension: pack.dimension,
         frame_index: index,
         hide_gui: u32::from(pack.hide_gui),
         precipitation: pack.biome_precipitation.clamp(0, 2) as u32,
@@ -1782,13 +2223,14 @@ pub fn frame_inputs(
         reflection_resolution: reflection_size(size).map(|s| s as f32),
         mods: pack.mod_params,
         light_direction: match shadow {
-            Some(s) => super::pack_uniforms::shadow_light(frame, s),
-            None => body(super::pack_uniforms::light_angle(frame)),
+            Some(s) => super::pack_uniforms::native_light(frame, s, moon),
+            None => body(super::pack_uniforms::light_angle(frame, moon)),
         }
         .to_array(),
         has_shadow: u32::from(shadow.is_some()),
         shadow_view_proj: m(shadow.map_or(Mat4::IDENTITY, |s| {
-            super::pack_uniforms::shadow_culling(frame, s)
+            let light = super::pack_uniforms::native_light(frame, s, moon);
+            super::pack_uniforms::shadow_culling_at(light, frame.camera, s)
         })),
         shadow_distance: shadow.map_or(0.0, |s| s.distance),
         shadow_distortion: shadow.map_or(0.0, |s| {
@@ -1818,14 +2260,89 @@ pub fn frame_inputs(
         fog_environment: [fog[0], fog[1]],
         fog_render: [fog[2], fog[3]],
         moon_phase: frame.sky.moon_phase,
-        padding: [0; 1],
+        day_count: pack.day_time.div_euclid(24000).max(0) as u32,
         // `NativeFrame::write` sets it from the renderer's lightmap.
         full_lightmap: [0.0; 3],
-        full_lightmap_padding: [0; 1],
+        darkness_factor: frame.darkness.0.clamp(0.0, 1.0),
         // `NativeFrame::next_inputs` sets them from the world's jitter.
         jitter: [0.0; 2],
         previous_jitter: [0.0; 2],
+        camera_block: block.as_ivec3().to_array(),
+        has_skylight: u32::from(pack.has_skylight),
+        camera_fraction: (frame.camera - block).as_vec3().to_array(),
+        has_ceiling: u32::from(pack.has_ceiling),
+        lightning: nearest_bolt(frame),
+        end_flash_direction: pack.end_flash_direction.normalize_or_zero().to_array(),
+        end_flash: pack.end_flash,
+        min_y: pack.min_y,
+        world_height: pack.height,
+        logical_height: pack.logical_height,
+        cloud_height: pack.cloud_height,
+        ambient_light: pack.ambient_light,
+        dimension_key: pack.dimension_key,
+        health: vital(status.health / status.max_health.max(1.0)),
+        food: vital(status.food / super::pack_uniforms::MAX_HUNGER),
+        air: vital(status.air / super::pack_uniforms::MAX_AIR),
+        armor: vital(status.armor / super::pack_uniforms::MAX_ARMOR),
+        max_health: if status.survival {
+            status.max_health
+        } else {
+            -1.0
+        },
+        mood: pack.mood,
+        held_item: pack.native_held_items,
+        held_light: pack.native_held_light,
+        biome_key: pack.biome_key,
+        is_hurt: u32::from(status.hurt),
+        is_burning: u32::from(status.burning),
+        is_sneaking: u32::from(status.sneaking),
+        is_sprinting: u32::from(status.sprinting),
+        is_swimming: u32::from(status.swimming),
+        is_gliding: u32::from(pack.elytra_flying),
+        is_spectator: u32::from(status.spectator),
+        // Spectators count as invisible, as Iris's `is_invisible`.
+        is_invisible: u32::from(status.invisible || status.spectator),
+        is_riding: u32::from(status.riding),
+        is_on_ground: u32::from(pack.on_ground),
+        right_handed: u32::from(pack.right_handed),
+        first_person: u32::from(frame.first_person),
+        dynamic_light_count: pack.native_dynamic_light_count,
+        world_padding: [0; 2],
+        dynamic_lights: pack.native_dynamic_lights,
+        date: pack.date,
+        selected_block_material: pack.selected_block_material,
+        clock: pack.clock,
+        boss_battle: pack.boss_battle,
+        selected_block: pack.selected_block.map_or([0.0; 4], |b| {
+            let at = glam::DVec3::from_array(b.map(f64::from)) - frame.camera;
+            [at.x as f32, at.y as f32, at.z as f32, 1.0]
+        }),
+        vehicle: pack.vehicle,
+        selection_padding: [0; 3],
     }
+}
+
+/// `Frame.lightning`: the bolt nearest the camera, its foot camera-relative, `w` 1; zeros
+/// without one.
+fn nearest_bolt(frame: &Frame) -> [f32; 4] {
+    let at = |b: &super::lightning::Bolt| glam::DVec3::from_array(b.at) - frame.camera;
+    let near = frame
+        .lightning
+        .bolts
+        .iter()
+        .map(at)
+        .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    near.map_or([0.0; 4], |v| v.as_vec3().extend(1.0).to_array())
+}
+
+/// The moon's sky angle in degrees: Minecraft's, opposite the sun, or with a `[sky]
+/// moon_period` of `days` one that falls a whole turn behind the sun every `days` days, full at
+/// noon of day 0 and new (on the sun) at noon of day `days / 2`.
+fn moon_angle(frame: &Frame, moon_period: Option<f32>) -> f32 {
+    moon_period.map_or(frame.sky.moon_angle, |days| {
+        let turns = (frame.pack.day_time - 6000) as f64 / 24000.0 / f64::from(days);
+        frame.sky.sun_angle + 180.0 - 360.0 * turns.rem_euclid(1.0) as f32
+    })
 }
 
 /// `frame.full_lightmap` from `lightmap`, the renderer's lightmap as it uploads it
@@ -1837,16 +2354,44 @@ pub(super) fn full_lightmap(lightmap: &[u8; 16 * 16 * 4]) -> [f32; 3] {
     decoded([0, 1, 2].map(|i| f32::from(lightmap[at + i]) / 255.0))
 }
 
+/// A pack's `[[textures]]` entry on the GPU, and how the stages bind it.
+#[derive(Clone)]
+pub struct PackTextureGpu {
+    pub view: wgpu::TextureView,
+    pub sampler: wgpu::Sampler,
+    /// `D3` for a texture with slices (`depth` > 1), else `D2`.
+    pub dimension: wgpu::TextureViewDimension,
+    /// Bound as a filterable float texture with a filtering sampler; 32-bit floats aren't.
+    pub filterable: bool,
+}
+
 /// The pack's `[[textures]]` (`check::Image`s), uploaded with samplers as the manifest says.
 pub fn pack_textures(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     report: &horizon_shader_api::Report,
-) -> Vec<(wgpu::TextureView, wgpu::Sampler)> {
+) -> Vec<PackTextureGpu> {
+    use horizon_shader_api::TextureFormat as F;
     report
         .textures
         .iter()
         .map(|(t, image)| {
+            let format = match t.format {
+                F::R8 => wgpu::TextureFormat::R8Unorm,
+                F::Rg8 => wgpu::TextureFormat::Rg8Unorm,
+                F::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+                F::R16f => wgpu::TextureFormat::R16Float,
+                F::Rg16f => wgpu::TextureFormat::Rg16Float,
+                F::Rgba16f => wgpu::TextureFormat::Rgba16Float,
+                F::R32f => wgpu::TextureFormat::R32Float,
+                F::Rg32f => wgpu::TextureFormat::Rg32Float,
+                F::Rgba32f => wgpu::TextureFormat::Rgba32Float,
+            };
+            let (dimension, view_dimension) = if image.depth > 1 {
+                (wgpu::TextureDimension::D3, wgpu::TextureViewDimension::D3)
+            } else {
+                (wgpu::TextureDimension::D2, wgpu::TextureViewDimension::D2)
+            };
             let texture = wgpu::util::DeviceExt::create_texture_with_data(
                 device,
                 queue,
@@ -1855,17 +2400,17 @@ pub fn pack_textures(
                     size: wgpu::Extent3d {
                         width: image.width,
                         height: image.height,
-                        depth_or_array_layers: 1,
+                        depth_or_array_layers: image.depth,
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    dimension,
+                    format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 },
                 wgpu::util::TextureDataOrder::LayerMajor,
-                &image.rgba,
+                &image.texels,
             );
             let filter = if t.linear {
                 wgpu::FilterMode::Linear
@@ -1881,27 +2426,61 @@ pub fn pack_textures(
                 label: Some(&t.id),
                 address_mode_u: address,
                 address_mode_v: address,
+                address_mode_w: address,
                 mag_filter: filter,
                 min_filter: filter,
                 ..Default::default()
             });
-            (texture.create_view(&Default::default()), sampler)
+            PackTextureGpu {
+                view: texture.create_view(&Default::default()),
+                sampler,
+                dimension: view_dimension,
+                filterable: t.format.filterable(),
+            }
         })
         .collect()
 }
 
-/// Layout entries of `count` pack textures and their samplers.
-pub(super) fn pack_texture_entries(count: usize) -> Vec<wgpu::BindGroupLayoutEntry> {
-    use horizon_shader_api::stages::{TEXTURE_BINDING, TEXTURE_SAMPLER_BINDING};
+/// Layout entries of the pack's textures and their samplers.
+/// `[shadow] data`'s targets in group 3 (`stages::SHADOW_DATA_BINDING`), for `count` of them.
+fn shadow_data_entries(count: usize) -> impl Iterator<Item = wgpu::BindGroupLayoutEntry> {
+    let float = wgpu::TextureSampleType::Float { filterable: true };
     (0..count as u32)
-        .flat_map(|i| {
+        .map(move |i| texture_entry(horizon_shader_api::stages::SHADOW_DATA_BINDING + i, float))
+}
+
+/// The bindings of `shadow_data_entries`.
+fn shadow_data_group_entries(
+    views: &[wgpu::TextureView],
+) -> impl Iterator<Item = wgpu::BindGroupEntry<'_>> {
+    views
+        .iter()
+        .enumerate()
+        .map(|(i, view)| wgpu::BindGroupEntry {
+            binding: horizon_shader_api::stages::SHADOW_DATA_BINDING + i as u32,
+            resource: wgpu::BindingResource::TextureView(view),
+        })
+}
+
+pub(super) fn pack_texture_entries(textures: &[PackTextureGpu]) -> Vec<wgpu::BindGroupLayoutEntry> {
+    use horizon_shader_api::stages::{TEXTURE_BINDING, TEXTURE_SAMPLER_BINDING};
+    (0u32..)
+        .zip(textures)
+        .flat_map(|(i, t)| {
+            let sampler = if t.filterable {
+                wgpu::SamplerBindingType::Filtering
+            } else {
+                wgpu::SamplerBindingType::NonFiltering
+            };
             [
                 wgpu::BindGroupLayoutEntry {
                     binding: TEXTURE_BINDING + i,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float {
+                            filterable: t.filterable,
+                        },
+                        view_dimension: t.dimension,
                         multisampled: false,
                     },
                     count: None,
@@ -1909,7 +2488,7 @@ pub(super) fn pack_texture_entries(count: usize) -> Vec<wgpu::BindGroupLayoutEnt
                 wgpu::BindGroupLayoutEntry {
                     binding: TEXTURE_SAMPLER_BINDING + i,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: wgpu::BindingType::Sampler(sampler),
                     count: None,
                 },
             ]
@@ -1919,21 +2498,21 @@ pub(super) fn pack_texture_entries(count: usize) -> Vec<wgpu::BindGroupLayoutEnt
 
 /// Group entries of the pack's textures, as `pack_texture_entries` lays them out.
 pub(super) fn pack_texture_group_entries(
-    textures: &[(wgpu::TextureView, wgpu::Sampler)],
+    textures: &[PackTextureGpu],
 ) -> Vec<wgpu::BindGroupEntry<'_>> {
     use horizon_shader_api::stages::{TEXTURE_BINDING, TEXTURE_SAMPLER_BINDING};
     textures
         .iter()
         .enumerate()
-        .flat_map(|(i, (view, sampler))| {
+        .flat_map(|(i, t)| {
             [
                 wgpu::BindGroupEntry {
                     binding: TEXTURE_BINDING + i as u32,
-                    resource: wgpu::BindingResource::TextureView(view),
+                    resource: wgpu::BindingResource::TextureView(&t.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: TEXTURE_SAMPLER_BINDING + i as u32,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::Sampler(&t.sampler),
                 },
             ]
         })
@@ -1947,7 +2526,12 @@ mod tests {
         use super::{Writes, plan};
         // Bloom into a target, a pass of the chain, a kept texture, the picture.
         let (bloom, kept) = (Some(Writes::Target(0)), Some(Writes::Kept(1)));
-        let p = plan(&[bloom, None, kept, None, None]);
+        let p = plan(
+            &[bloom, None, kept, None, None],
+            &[true; 5],
+            0,
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
         let writes: Vec<_> = p.iter().map(|p| p.writes).collect();
         assert!(writes[0] == Writes::Target(0));
         assert!(writes[1] == Writes::Chain(0));
@@ -1956,6 +2540,43 @@ mod tests {
         assert!(writes[4] == Writes::Picture);
         let reads: Vec<_> = p.iter().map(|p| p.reads).collect();
         assert_eq!(reads, [None, None, Some(0), Some(0), Some(1)]);
+    }
+
+    /// The deferred passes chain apart from the rest: the last draws the world, and the first
+    /// after them reads the world afresh.
+    #[test]
+    fn deferred_passes_end_on_the_world() {
+        use super::{Writes, plan};
+        let world = wgpu::TextureFormat::Rgba16Float;
+        let ao = Some(Writes::Target(0));
+        let p = plan(&[ao, None, None, None, None], &[true; 5], 3, world);
+        let writes: Vec<_> = p.iter().map(|p| p.writes).collect();
+        assert!(writes[0] == Writes::Target(0));
+        assert!(writes[1] == Writes::Chain(0));
+        assert!(writes[2] == Writes::World(world));
+        assert!(writes[3] == Writes::Chain(0));
+        assert!(writes[4] == Writes::Picture);
+        let reads: Vec<_> = p.iter().map(|p| p.reads).collect();
+        assert_eq!(reads, [None, None, Some(0), None, Some(0)]);
+    }
+
+    /// A pass left out (`[[post]] when`) draws nowhere of the chain's: the pass after it reads
+    /// what the one before wrote.
+    #[test]
+    fn a_pass_left_out_is_skipped_by_the_chain() {
+        use super::{Writes, plan};
+        let world = wgpu::TextureFormat::Rgba16Float;
+        let p = plan(
+            &[None, None, None, None],
+            &[true, false, true, true],
+            0,
+            world,
+        );
+        let reads: Vec<_> = p.iter().map(|p| p.reads).collect();
+        assert_eq!(reads, [None, Some(0), Some(0), Some(1)]);
+        let writes: Vec<_> = p.iter().map(|p| p.writes).collect();
+        assert!(writes[0] == Writes::Chain(0) && writes[2] == Writes::Chain(1));
+        assert!(writes[3] == Writes::Picture);
     }
     /// `[sky] sun_path_rotation` turns the sun and moon the stages read with the shadow light,
     /// and without it the path stays overhead, in the X-Y plane.
@@ -1966,14 +2587,21 @@ mod tests {
         let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
         frame.sky.sun_angle = 20.0;
         frame.sky.moon_angle = 200.0;
-        let flat = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, 0.0);
+        let flat = super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
         assert!(flat.sun_direction[2].abs() < 1e-6);
         let shadow = horizon_shaders::Shadow {
             sun_path_rotation: -40.0,
             ..horizon_shaders::Shadow::default()
         };
-        let tilted =
-            super::frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, Some(&shadow), -40.0);
+        let tilted = super::frame_inputs(
+            &frame,
+            [4, 4],
+            Mat4::IDENTITY,
+            0.0,
+            0,
+            Some(&shadow),
+            (-40.0, None),
+        );
         let sun = Vec3::from(tilted.sun_direction);
         assert!(sun.abs_diff_eq(Vec3::from(tilted.light_direction), 1e-5));
         assert!(
@@ -1981,6 +2609,47 @@ mod tests {
             "a negative tilt leans the path south (+Z): {sun}"
         );
         assert!(Vec3::from(tilted.moon_direction).abs_diff_eq(-sun, 1e-5));
+    }
+    /// `[sky] moon_period` 8: the moon is full (opposite the sun) at noon of day 0 and new (on
+    /// the sun) at noon of day 4, and by night the shadow camera's light is that moon.
+    #[test]
+    fn a_moon_period_moves_the_moon_and_the_night_light_with_it() {
+        use glam::Vec3;
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        let shadow = crate::gfx::native_shadow::camera(&Default::default());
+        let inputs = |frame: &Frame| {
+            super::frame_inputs(
+                frame,
+                [4, 4],
+                Mat4::IDENTITY,
+                0.0,
+                0,
+                Some(&shadow),
+                (0.0, Some(8.0)),
+            )
+        };
+        // Noon: the sun overhead, Minecraft's moon straight below.
+        (frame.sky.sun_angle, frame.sky.moon_angle) = (0.0, 180.0);
+        frame.pack.day_time = 6000;
+        let full = inputs(&frame);
+        assert!(Vec3::from(full.moon_direction).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+        frame.pack.day_time = 4 * 24000 + 6000;
+        let new = inputs(&frame);
+        assert!(Vec3::from(new.moon_direction).abs_diff_eq(Vec3::Y, 1e-5));
+        assert_eq!(new.day_count, 4);
+        // Midnight of day 1, Minecraft's moon overhead: 1.5 days of 8 behind full, 67.5° short
+        // of the anti-sun, so 22.5° above the eastern (+x) horizon.
+        (frame.sky.sun_angle, frame.sky.moon_angle) = (180.0, 0.0);
+        frame.pack.day_time = 24000 + 18000;
+        let night = inputs(&frame);
+        let moon = Vec3::from(night.moon_direction);
+        let east = 22.5f32.to_radians();
+        assert!(
+            moon.abs_diff_eq(Vec3::new(east.cos(), east.sin(), 0.0), 1e-5),
+            "{moon}"
+        );
+        assert!(Vec3::from(night.light_direction).abs_diff_eq(moon, 1e-5));
     }
     #[test]
     fn eased_values_start_at_the_target_and_halve_the_distance() {
@@ -2004,7 +2673,7 @@ mod tests {
         let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
         let shadow = crate::gfx::native_shadow::camera(&Default::default());
         let light = |frame: &Frame, shadow| {
-            frame_inputs(frame, [4, 4], Mat4::IDENTITY, 0.0, 0, shadow, 0.0)
+            frame_inputs(frame, [4, 4], Mat4::IDENTITY, 0.0, 0, shadow, (0.0, None))
                 .light_direction
                 .map(f32::to_bits)
         };
@@ -2014,7 +2683,7 @@ mod tests {
             (200.0, 20.0, false, [0xbeaf_1d43, 0x3f70_8fb3, 0xb280_6bc8]),
         ] {
             (frame.sky.sun_angle, frame.sky.moon_angle) = (sun, moon);
-            let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, 0.0);
+            let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
             let body = if by_day {
                 inputs.sun_direction
             } else {
@@ -2045,7 +2714,15 @@ mod tests {
         let redone = drawn[0] as f32 / drawn[1] as f32;
         let at_drawn = crate::gfx::world_projection(frame.fov_degrees, redone, frame.depth_far);
         assert_ne!(at_drawn, renderer.projection, "the sizes' aspects differ");
-        let inputs = frame_inputs(&frame, drawn, renderer.projection, 0.0, 0, None, 0.0);
+        let inputs = frame_inputs(
+            &frame,
+            drawn,
+            renderer.projection,
+            0.0,
+            0,
+            None,
+            (0.0, None),
+        );
         let m = Mat4::from_cols_array_2d;
         let pose = frame.bob * frame.spin;
         let pack = m(&inputs.projection) * m(&inputs.view);
@@ -2054,6 +2731,60 @@ mod tests {
         let inverse = m(&inputs.projection_inverse) * m(&inputs.projection);
         assert!(inverse.abs_diff_eq(Mat4::IDENTITY, 1e-4), "{inverse}");
         assert_eq!(inputs.resolution, [321.0, 181.0]);
+    }
+
+    /// `frame.dynamic_lights` are the game's list as it gathered it for the pack, nearest first,
+    /// the rest zeros, and `dynamic_light_count` says how many hold a light.
+    #[test]
+    fn the_dynamic_lights_reach_a_horizon_pack_as_gathered() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.dynamic_light_count, 0);
+        assert_eq!(inputs.dynamic_lights, [[0.0; 4]; 16]);
+        frame.pack.native_dynamic_lights[0] = [0.5, 1.2, -2.0, 14.0];
+        frame.pack.native_dynamic_lights[1] = [-6.0, 0.25, 3.0, 15.0];
+        frame.pack.native_dynamic_light_count = 2;
+        let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.dynamic_light_count, 2);
+        assert_eq!(
+            inputs.dynamic_lights[..3],
+            [[0.5, 1.2, -2.0, 14.0], [-6.0, 0.25, 3.0, 15.0], [0.0; 4]]
+        );
+    }
+
+    /// The selected block reaches a pack camera-relative, `w` 1; no block is all zeros.
+    #[test]
+    fn the_selected_block_is_camera_relative() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.selected_block, [0.0; 4]);
+        frame.camera = glam::DVec3::new(100.5, 64.25, -20.75);
+        (
+            frame.pack.selected_block,
+            frame.pack.selected_block_material,
+        ) = (Some([101, 63, -22]), 7);
+        frame.pack.boss_battle = 2;
+        let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+        assert_eq!(inputs.selected_block, [0.5, -1.25, -1.25, 1.0]);
+        assert_eq!((inputs.selected_block_material, inputs.boss_battle), (7, 2));
+    }
+
+    /// HORIZON-ISSUES #21: the dimension comes from where the camera is, not from which sky or
+    /// lighting Horizon draws: a mod's dimension is 2, and the End is 1 with Horizon's sky off.
+    #[test]
+    fn the_dimension_is_where_the_camera_is_not_which_sky_draws() {
+        let hud = crate::hud::HudBatch::scratch([4, 4]);
+        let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
+        for (dimension, end_sky, nether_lighting) in
+            [(2, true, false), (2, false, true), (1, false, false)]
+        {
+            (frame.pack.dimension, frame.end_sky, frame.nether_lighting) =
+                (dimension, end_sky, nether_lighting);
+            let inputs = frame_inputs(&frame, [4, 4], Mat4::IDENTITY, 0.0, 0, None, (0.0, None));
+            assert_eq!(inputs.dimension, dimension);
+        }
     }
 
     #[test]
@@ -2292,6 +3023,47 @@ api = \"0.2\"
         frame
     }
 
+    /// The world-sized targets a frame fits (#26): where there is no room, the old ones stay
+    /// (a failed texture kept at the right size would be bound, invalid, by every frame after)
+    /// and the next call makes them; the mirror falls back to the blank.
+    #[test]
+    fn targets_without_room_keep_the_old_ones_and_are_made_on_the_next_call() {
+        use crate::gfx::frame_targets::NO_ROOM;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device(false) else {
+            return;
+        };
+        let mut frame = sdr_frame(&device, &queue);
+        frame.reads_opaque = true;
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let depth = texture(&device, wgpu::TextureFormat::Depth32Float, usage);
+        let color = texture(&device, INTERMEDIATE, usage);
+        let side = |t: &wgpu::Texture| [t.width(), t.height()];
+        let mirror = texture(&device, INTERMEDIATE, usage).create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+
+        NO_ROOM.set(4);
+        assert!(!frame.fit_opaque(&device, &depth, Some(&color)));
+        assert_ne!(side(&frame.opaque_depth), [4, 4]);
+        assert_ne!(side(&frame.opaque_color), [4, 4]);
+        frame.fit_surface(&device, [4, 4]);
+        assert_ne!(side(&frame.surface), [4, 4]);
+        assert!(frame.linear_mirror(&device, &mut encoder, mirror.clone()) == frame.blank);
+        assert_eq!(NO_ROOM.get(), 0);
+
+        assert!(frame.fit_opaque(&device, &depth, Some(&color)));
+        assert_eq!(side(&frame.opaque_depth), [4, 4]);
+        assert_eq!(side(&frame.opaque_color), [4, 4]);
+        frame.fit_surface(&device, [4, 4]);
+        assert_eq!(side(&frame.surface), [4, 4]);
+        let linear = frame.linear_mirror(&device, &mut encoder, mirror);
+        assert!(linear != frame.blank);
+        assert_eq!(side(linear.texture()), [4, 4]);
+        queue.submit([encoder.finish()]);
+    }
+
     fn texture(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
@@ -2311,6 +3083,108 @@ api = \"0.2\"
             usage,
             view_formats: &[],
         })
+    }
+
+    /// `[[post]] when`: with its option off a pass doesn't draw, and the next reads the world.
+    #[test]
+    fn a_pass_whose_when_option_is_off_does_not_draw() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device(false) else {
+            return;
+        };
+        let manifest = "schema = 1
+id = \"t\"
+name = \"T\"
+version = \"1\"
+api = \"0.2\"
+            [[post]]
+file = \"red.wgsl\"
+when = \"glow\"
+[[post]]
+file = \"keep.wgsl\"
+            [[options]]
+id = \"glow\"
+name = \"Glow\"
+type = \"bool\"
+default = true
+";
+        let red = "fn post(input: PostInput) -> vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+";
+        let keep = "fn post(input: PostInput) -> vec4<f32> { return input.color; }
+";
+        let files = [(MANIFEST, manifest), ("red.wgsl", red), ("keep.wgsl", keep)]
+            .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let frame = sdr_frame(&device, &queue);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let color = texture(&device, format, usage).create_view(&Default::default());
+        let depth = texture(&device, wgpu::TextureFormat::Depth32Float, usage)
+            .create_view(&Default::default());
+        let screen = texture(
+            &device,
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        // The screen's first texel's red with the option `glow` at `on`, over a world of red 0.
+        let red_with = |on: f64| {
+            let report = check(&pack).unwrap();
+            let constants = [("glow".to_owned(), on)];
+            let (stages, manifest) = (report.stages, &report.manifest);
+            let mut post =
+                NativePost::new(&device, stages, manifest, &constants, format, &frame, None)
+                    .unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.5,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            let view = screen.create_view(&Default::default());
+            let world = (&color, &depth, &frame.surface_view);
+            post.run(&device, &mut encoder, world, &view, [4, 4], None, None);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT * 4),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                screen.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                        rows_per_image: Some(4),
+                    },
+                },
+                screen.size(),
+            );
+            queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let red = buffer.slice(..).get_mapped_range().unwrap()[0];
+            red
+        };
+        assert!(red_with(1.0) > 200);
+        assert_eq!(red_with(0.0), 0);
     }
 
     /// Two passes: the first doubles the world's light (over 1, so the half-float target must
@@ -2459,7 +3333,8 @@ api = \"0.2\"
 
     /// OpenGL refuses `Rgba32Float` as a render attachment (GLES 3 semantics, absent
     /// `EXT_color_buffer_float`) but always renders to the integer formats, so the surface
-    /// is an integer format, and `surface_at` gets the floats back from the stored bits.
+    /// is an integer format, and `surface_at` gets the fields back from the stored bits, as the
+    /// material prelude's `set_surface` and `set_surface_material` packed them.
     #[test]
     fn the_surface_is_an_integer_target_that_the_post_stage_reads_bit_exact() {
         let _gpu = crate::gfx::test_gpu::lock();
@@ -2471,27 +3346,27 @@ api = \"0.2\"
             return;
         };
         let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
-            [[post]]\nfile = \"a.wgsl\"\n";
-        // The surface's fields on the colour: normal x, smoothness and data, all 0 when absent.
+            [material]\nfile = \"m.wgsl\"\nsurface_material = true\n[[post]]\nfile = \"a.wgsl\"\n";
+        let m = "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n";
+        // The surface's fields on the colour, all 0 when absent: normal x, smoothness and data
+        // at pixel 0; reflectance, porosity and emission at 1; whether the id holds at 2.
         let a = "fn post(input: PostInput) -> vec4<f32> {\n    \
             let s = surface_at(vec2<i32>(input.pixel));\n    \
-            return vec4<f32>(s.normal.x, s.smoothness, s.data, 1.0);\n}\n";
-        let files = [(MANIFEST, manifest), ("a.wgsl", a)]
+            if input.pixel.x < 1.0 { return vec4<f32>(s.normal.x, s.smoothness, s.data, 1.0); }\n    \
+            if input.pixel.x < 2.0 { return vec4<f32>(s.reflectance, s.porosity, s.emission, 1.0); }\n    \
+            return vec4<f32>(select(0.0, 1.0, s.id == 4660u), 0.0, 0.0, 1.0);\n}\n";
+        let files = [(MANIFEST, manifest), ("m.wgsl", m), ("a.wgsl", a)]
             .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
             .into();
-        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let pack = Pack::from_files(files).unwrap();
+        let report = check(&pack).unwrap();
+        let (material, posts): (Vec<_>, Vec<_>) = (report.stages.into_iter())
+            .partition(|s| s.kind == horizon_shader_api::StageKind::Material);
+        assert_eq!(material.len(), 1);
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let frame = sdr_frame(&device, &queue);
-        let mut post = NativePost::new(
-            &device,
-            report.stages,
-            &report.manifest,
-            &[],
-            format,
-            &frame,
-            None,
-        )
-        .unwrap();
+        let mut post =
+            NativePost::new(&device, posts, &report.manifest, &[], format, &frame, None).unwrap();
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let color = texture(&device, format, usage).create_view(&Default::default());
         let depth = texture(&device, wgpu::TextureFormat::Depth32Float, usage)
@@ -2508,18 +3383,24 @@ api = \"0.2\"
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // What the material stage stores, as the bits of floats: the normal +x (octahedral
-        // (1, 0), two snorm16), smoothness 0.75, data 0.25 and the fragment's depth 0.5.
+        // What the material stage stores, through its prelude's own functions, the material's
+        // first (each keeps the other's bits): the normal +x, smoothness 0.8, data 0.25,
+        // reflectance 0.6, porosity 0.2, emission 1, id 0x1234, and the fragment's depth 0.5.
+        let composed =
+            horizon_shader_api::compose(&pack, horizon_shader_api::StageKind::Material, "m.wgsl");
         let writer = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl(
-                "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                (composed.text
+                    + "
+                @vertex fn test_vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
                     return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
                 }
-                @fragment fn fs() -> @location(0) vec4<u32> {
-                    return bitcast<vec4<u32>>(vec4<f32>(
-                        bitcast<f32>(pack2x16snorm(vec2<f32>(1.0, 0.0))), 0.75, 0.25, 0.5));
-                }"
+                @fragment fn test_fs() -> @location(0) vec4<u32> {
+                    set_surface_material(0.6, 0.2, 1.0, 4660u);
+                    set_surface(vec3<f32>(1.0, 0.0, 0.0), 0.8, 0.25);
+                    return vec4<u32>(horizon_surface.xyz, bitcast<u32>(0.5));
+                }")
                 .into(),
             ),
         });
@@ -2528,7 +3409,7 @@ api = \"0.2\"
             layout: None,
             vertex: wgpu::VertexState {
                 module: &writer,
-                entry_point: Some("vs"),
+                entry_point: Some("test_vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
@@ -2537,7 +3418,7 @@ api = \"0.2\"
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &writer,
-                entry_point: Some("fs"),
+                entry_point: Some("test_fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: super::super::native_material::SURFACE_FORMAT,
@@ -2614,16 +3495,19 @@ api = \"0.2\"
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let pixel = buffer.slice(..).get_mapped_range().unwrap()[..4].to_vec();
+            let row = buffer.slice(..).get_mapped_range().unwrap()[..12].to_vec();
             buffer.unmap();
-            pixel
+            row
         };
-        // Present where the world's depth is the stored one: +x, 0.75, 0.25, shown as light
-        // (encoded: 255, 223.7, 135.8). None sits halfway between two 8-bit levels, where
-        // drivers round either way.
-        assert_eq!(read(0.5), [255, 224, 136, 255]);
+        // Present where the world's depth is the stored one, shown as light: +x, 0.8 (encoded
+        // 230.4), 0.25 (135.8); 0.6 (202.2), 0.2 (122.7), 1; the id. None sits halfway
+        // between two 8-bit levels, where drivers round either way.
+        assert_eq!(
+            read(0.5),
+            [255, 230, 136, 255, 202, 123, 255, 255, 255, 0, 0, 255]
+        );
         // Hidden by something nearer drawn since: the stored values no longer show.
-        assert_eq!(read(0.25), [0, 0, 0, 255]);
+        assert_eq!(read(0.25), [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
     }
 
     /// The surface holds float bit patterns, some of which are NaNs (a normal's two snorm16
@@ -2877,6 +3761,134 @@ api = \"0.2\"
                     .zip(want)
                     .all(|(&got, want)| got.abs_diff(want) <= 1),
                 "{extra}: {pixel:?}"
+            );
+        }
+    }
+
+    /// Two deferred passes (halve, then pass on) draw the world's picture before translucent
+    /// terrain, encoded as the frame holds it; the pass after reads that world afresh. Where the
+    /// last deferred pass discards (the left half), the world stays as it was.
+    #[test]
+    fn deferred_passes_draw_the_world_the_chain_then_reads() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device(true) else {
+            return;
+        };
+        let manifest = "schema = 1
+id = \"t\"
+name = \"T\"
+version = \"1\"
+api = \"0.2\"
+                        [[post]]
+file = \"h.wgsl\"
+deferred = true
+                        [[post]]
+file = \"d.wgsl\"
+deferred = true
+                        [[post]]
+file = \"p.wgsl\"
+[tonemap]
+file = \"t.wgsl\"
+";
+        let files = [
+            (MANIFEST, manifest),
+            (
+                "h.wgsl",
+                "fn post(input: PostInput) -> vec4<f32> { return input.color * 0.5; }
+",
+            ),
+            (
+                "p.wgsl",
+                "fn post(input: PostInput) -> vec4<f32> { return input.color; }
+",
+            ),
+            (
+                "d.wgsl",
+                "fn post(input: PostInput) -> vec4<f32> {
+    if input.pixel.x < 2.0 { discard; }
+    return input.color;
+}
+",
+            ),
+            (
+                "t.wgsl",
+                "fn tonemap(input: TonemapInput) -> vec3<f32> { return input.color; }
+",
+            ),
+        ];
+        let files = files
+            .into_iter()
+            .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+            .collect();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        let (mut passes, others): (Vec<_>, Vec<_>) =
+            (report.stages.into_iter()).partition(|s| s.kind == StageKind::Post);
+        super::draws_world(&mut passes[1], false).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let frame = NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+        let inputs = FrameInputs {
+            headroom: 1.0,
+            ..Default::default()
+        };
+        queue.write_buffer(&frame.buffer, 0, bytemuck::bytes_of(&inputs));
+        let tonemap = others.iter().find(|s| s.kind == StageKind::Tonemap);
+        let manifest = &report.manifest;
+        let mut post =
+            NativePost::new(&device, passes, manifest, &[], format, &frame, tonemap).unwrap();
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let color = texture(&device, format, usage).create_view(&Default::default());
+        let depth = texture(&device, wgpu::TextureFormat::Depth32Float, usage)
+            .create_view(&Default::default());
+        let screen = texture(
+            &device,
+            format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let clear = wgpu::Color {
+            r: 0.8,
+            g: 0.4,
+            b: 0.2,
+            a: 1.0,
+        };
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        }));
+        let world = (&color, &depth, &frame.surface_view);
+        let size = [4, 4];
+        let ready =
+            post.prepare_deferred(&device, &mut encoder, world, size, size, size, None, None);
+        assert!(ready);
+        post.run_deferred(&device, &mut encoder, &color, size, None);
+        let view = screen.create_view(&Default::default());
+        post.run(&device, &mut encoder, world, &view, size, None, None);
+        let buffer = crate::gfx::copy_frame(&device, &mut encoder, &screen, size);
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let row = buffer.slice(..).get_mapped_range().unwrap()[..16].to_vec();
+        // Half the light: each encoded channel times 0.5^(1 / 2.2), once; none where discarded.
+        let half = 0.5f32.powf(1.0 / 2.2);
+        for (x, scale) in [(0, 1.0), (3, half)] {
+            let pixel = &row[x * 4..x * 4 + 3];
+            let want = [0.8, 0.4, 0.2].map(|c: f32| (c * scale * 255.0).round() as u8);
+            assert!(
+                pixel
+                    .iter()
+                    .zip(want)
+                    .all(|(&got, want)| got.abs_diff(want) <= 1),
+                "pixel {x}: {pixel:?} against {want:?}"
             );
         }
     }

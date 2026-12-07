@@ -3814,8 +3814,9 @@ mod stack_size_tests {
         let mods: Mods = vec![ModEntry::new("testmod", Box::new(TestMod))].into();
         mod_api::testing::with_parts_scope(|| {
             mod_platform::testing::with_mods(mods.clone(), || {
-                let mut game = server_game();
+                // Before the game: it resolves its own parts table as it loads.
                 install_parts(&mods).unwrap();
+                let mut game = server_game();
                 let pos = (2, 4, 3);
                 let state = game
                     .pack

@@ -30,7 +30,12 @@ fn shader_with(entity: &str, more: &str) -> String {
         .into();
     let report = check(&Pack::from_files(files).unwrap()).unwrap();
     let stage = &report.stages[0];
-    shader_source(&stage.source, report.manifest.fog, stage.light_source())
+    shader_source(
+        &stage.source,
+        report.manifest.fog,
+        stage.light_source(),
+        stage.entity_material(),
+    )
 }
 
 /// A stage that fogs its own surfaces, as vanilla would, under `[frame] fog = "pack"`.
@@ -84,16 +89,20 @@ fn the_renderers_names_are_reserved() {
     assert_eq!(added, [] as [&str; 0]);
 }
 
-/// The shader the renderer builds around a pack's stage is valid WGSL with both of its
-/// pipelines' entries, whatever names the pack's own code takes: Horizon's are prefixed.
+/// The shader the renderer builds around a pack's stage is valid WGSL with its pipelines'
+/// entries, whatever names the pack's own code takes: Horizon's are prefixed.
 #[test]
 fn the_packs_entity_shader_validates() {
-    let entities = [VANILLA.to_owned(), OWN_NAMES.to_owned() + VANILLA];
+    // One that reads its quad's `[[entity_materials]]` id from the per-quad buffer.
+    let material = VANILLA.replace("input.shade;", "input.shade * f32(input.entity_material);");
+    let entities = [VANILLA.to_owned(), OWN_NAMES.to_owned() + VANILLA, material];
     let surface = "surface = true\n";
     let fogs = [("", false), (OWN_FOG, false), (surface, true)];
     for (entity, (more, surfaces)) in entities.iter().flat_map(|e| fogs.map(|f| (e, f))) {
         let source = shader_with(entity, more);
-        let source = if surfaces { surfaced(&source) } else { source };
+        let reads = entity.contains("entity_material");
+        assert_eq!(source.contains("horizon_entity_quads"), reads);
+        let source = if surfaces { surfaced(&source, false) } else { source };
         let module = naga::front::wgsl::parse_str(&source)
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         naga::valid::Validator::new(
@@ -110,6 +119,8 @@ fn the_packs_entity_shader_validates() {
         ] {
             assert!(entries.contains(&entry), "{entry} in {entries:?}");
         }
+        // Under `[entity] surface` the hand, translucent draws and glows take the colour alone.
+        assert_eq!(entries.contains(&"horizon_entity_fs_colour"), surfaces);
     }
 }
 
@@ -127,7 +138,7 @@ fn the_entries_around_a_stage_horizon_fogs_are_unchanged() {
     let engine = entries("");
     assert_eq!(
         format!("{:x}", Sha256::digest(&engine)),
-        "ebd9010e458b0a778bb0ba6852736233788906a4f7890e5160cc287375f51c5a"
+        "f38820be3ec73a1cd7d33a4631c944b8cddf607fc049019b4ad4b806bda058b1"
     );
     assert!(!engine.contains("vanilla_fog"));
     let own = entries(OWN_FOG);
@@ -369,9 +380,9 @@ fn quad(layer: u32) -> [Vertex; 4] {
 
 /// The kinds follow the game's runs through the sorted batch: an ordinary quad inside a run
 /// takes its kind; one before, between or after the runs takes none, whatever was drawn
-/// before it (an arrow after the last mob, a dragon after everything), and neither do the
-/// other materials' quads, in a run or not (a translucent item in a mob's hand). The frame
-/// after has none unless the game names its runs again.
+/// before it (an arrow after the last mob, a dragon after everything). A translucent item's
+/// quad in a mob's hand takes the mob's, sorted apart as it is. The frame after has none
+/// unless the game names its runs again.
 #[test]
 fn quads_take_the_kind_of_their_run() {
     // Quads 0, 1, 3, 4 and 5 are ordinary; quad 2 is another material's (overlay 32, a
@@ -386,11 +397,11 @@ fn quads_take_the_kind_of_their_run() {
         let quads = batch.combined.chunks(4);
         quads.map(|q| q[3].layer >> super::KIND_SHIFT & 7).collect()
     };
-    // The ordinary quads lead the batch: 0, 1, 3, 4 and 5, then quad 2. Quad 4 follows the
-    // block entity's run and is in none.
-    assert_eq!(kinds(&mut batch), [0, 1, 2, 0, 1, 0]);
+    // The ordinary quads lead the batch: 0, 1, 3, 4 and 5, then quad 2, the entity's. Quad 4
+    // follows the block entity's run and is in none.
+    assert_eq!(kinds(&mut batch), [0, 1, 2, 0, 1, 1]);
     assert_eq!(batch.combined[4].layer & 0xffff, 5);
-    assert_eq!(batch.combined[20].layer, 32);
+    assert_eq!(batch.combined[20].layer & 0xffff, 32);
     assert_eq!(kinds(&mut batch), [0; 6]);
 }
 
@@ -462,6 +473,48 @@ fn runs_end_and_give_way_where_the_geometry_was_cut_back() {
     assert_eq!(bits(&runs), [0; 6]);
 }
 
+/// A run's quads take the `[[entity_materials]]` id of its last mark at or before them; a mark
+/// before the run, or a quad outside every run, gives none.
+#[test]
+fn marks_give_a_run_s_quads_their_material_ids() {
+    let ids = |runs: &EntityRuns| -> Vec<u32> {
+        runs.tags((0..6).map(|quad| quad * 4))
+            .map(|(_, id)| id)
+            .collect()
+    };
+    let mut runs = EntityRuns::default();
+    // A golem (3) from vertex 0, drawn nowhere the stage lights.
+    runs.mark(0, 3);
+    // A mob in a run: id 2 for its first quad, its second mark's 5 for the next.
+    runs.mark(4, 2);
+    runs.mark(8, 5);
+    runs.push(4..12, EntityKind::Entity);
+    // A run with no mark of its own after a marked one: none.
+    runs.push(12..16, EntityKind::Entity);
+    assert_eq!(ids(&runs), [0, 2, 5, 0, 0, 0]);
+    // The geometry cut back to vertex 4 and another mob drawn there: its mark replaces every
+    // later one, and its run ends where it does.
+    runs.mark(4, 7);
+    runs.push(4..12, EntityKind::Entity);
+    assert_eq!(ids(&runs), [0, 7, 7, 0, 0, 0]);
+    // Cut back to vertex 4 again and redrawn with no mark: the old marks there are gone.
+    runs.push(4..8, EntityKind::Entity);
+    assert_eq!(ids(&runs), [0, 0, 0, 0, 0, 0]);
+    // A mob marked at 8 and culled (an empty run), then an arrow drawn there unmarked: none.
+    runs.mark(8, 3);
+    runs.push(8..8, EntityKind::Entity);
+    runs.push(8..12, EntityKind::Entity);
+    assert_eq!(ids(&runs), [0, 0, 0, 0, 0, 0]);
+    // One mark for a group of runs (orbs) reaches the first only; the rest are marked one by one.
+    runs.mark(12, 2);
+    runs.push(12..16, EntityKind::Entity);
+    runs.mark(16, 2);
+    runs.push(16..20, EntityKind::Entity);
+    assert_eq!(ids(&runs), [0, 0, 0, 2, 2, 0]);
+    runs.clear();
+    assert_eq!(runs, EntityRuns::default());
+}
+
 /// Under `[entity] surface = true` an entity's point is `present` to the post stage's
 /// `surface_at`: the depth its fragment writes to the surface target is the one the depth
 /// test kept within `surface_at`'s tolerance, through the entity pipeline's depth bias, at
@@ -488,7 +541,7 @@ fn an_entity_s_surface_is_present_where_its_depth_is() {
         let n = depths.len();
         let list: Vec<String> = depths.iter().map(|d| format!("{d:e}")).collect();
         // A flat triangle a depth that covers only its own texel's centre (64 texels a row).
-        let source = surfaced(&shader_with(entity, "surface = true\n"))
+        let source = surfaced(&shader_with(entity, "surface = true\n"), false)
             + &format!(
                 "
 @vertex fn test_vs(@builtin(vertex_index) v: u32) -> horizon_entity_out {{

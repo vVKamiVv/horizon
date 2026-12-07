@@ -85,6 +85,17 @@ pub struct Metadata {
     pub particle_lights: Vec<horizon_shader_api::manifest::ParticleLight>,
     /// `[[lights]]`, for the colour of held and dropped items' light.
     pub light_colors: Vec<horizon_shader_api::manifest::LightColor>,
+    /// `[[dimensions]]`, for `Frame.dimension_key`.
+    pub dimensions: Vec<horizon_shader_api::manifest::DimensionKey>,
+    /// `[[biomes]]`, for `Frame.biome_key`.
+    pub biomes: Vec<horizon_shader_api::manifest::BiomeKey>,
+    /// `[[entity_materials]]`, for `EntityInput.entity_material`.
+    pub entity_materials: Vec<horizon_shader_api::manifest::EntityMaterial>,
+    /// `[frame] dynamic_lights`: the game fills the dynamic lights' grid.
+    pub dynamic_lights: bool,
+    /// `[[materials]]` ids by sprite layer, sorted by layer, as the material stage reads them
+    /// (`Renderer::native_layer_material`); set with `with_layer_materials`.
+    pub layer_materials: Vec<(u32, u32)>,
 }
 
 impl Metadata {
@@ -93,12 +104,24 @@ impl Metadata {
             name: report.manifest.name.clone(),
             particle_lights: report.manifest.particle_lights.clone(),
             light_colors: report.manifest.lights.clone(),
+            dimensions: report.manifest.dimensions.clone(),
+            biomes: report.manifest.biomes.clone(),
+            entity_materials: report.manifest.entity_materials.clone(),
+            dynamic_lights: report.manifest.dynamic_lights,
+            layer_materials: Vec::new(),
         }
+    }
+
+    /// With the pack's `[[materials]]` ids by sprite layer (`Manifest::sprite_materials`).
+    pub fn with_layer_materials(mut self, materials: &[(u32, u32)]) -> Self {
+        self.layer_materials = materials.to_vec();
+        self.layer_materials.sort_unstable();
+        self
     }
 }
 
 /// Whether the option `id` (a bool, or a number above 0) is on, or there is none to ask.
-fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
+pub(super) fn option_on(constants: &[(String, f64)], id: Option<&String>) -> bool {
     id.is_none_or(|id| {
         constants
             .iter()
@@ -153,6 +176,20 @@ fn chosen_cells(
     chosen.unwrap_or(d.cells)
 }
 
+/// `[sky] sun_path_rotation`, or the value its `sun_path_rotation_option` holds, in degrees.
+fn chosen_sun_path_rotation(
+    s: &horizon_shader_api::manifest::Stage,
+    options: &[horizon_shader_api::manifest::PackOption],
+    constants: &[(String, f64)],
+) -> f32 {
+    let chosen = s.sun_path_rotation_option.as_ref().and_then(|id| {
+        let option = options.iter().find(|o| o.id == *id)?;
+        let (_, value) = constants.iter().find(|(k, _)| k == id)?;
+        option.kind.number(*value)
+    });
+    chosen.map_or(s.sun_path_rotation.unwrap_or(0.0), |v| v as f32)
+}
+
 /// `[shadow]` with the option values `constants`: none while its `option` is off, else the
 /// resolution and distance its `resolution_option` and `distance_option` pick.
 fn chosen_shadow(
@@ -168,6 +205,7 @@ fn chosen_shadow(
     option_on(constants, s.option.as_ref()).then(|| horizon_shader_api::manifest::Shadow {
         resolution: number(s.resolution_option.as_ref()).map_or(s.resolution, |r| r as u32),
         distance: number(s.distance_option.as_ref()).map_or(s.distance, |d| d as f32),
+        stage: s.stage && option_on(constants, s.stage_option.as_ref()),
         ..s.clone()
     })
 }
@@ -414,12 +452,22 @@ impl NativePack {
             terrain.pbr,
             terrain.linear,
         );
-        let sun_path_rotation = report
-            .sky
-            .as_ref()
-            .and_then(|s| s.sun_path_rotation)
-            .unwrap_or(0.0);
+        // `[shadow] data`'s targets, bound even while the shadow option is off (1×1, 0).
+        frame.set_shadow_data(device, report.shadow.as_ref().map_or(&[], |s| &s.data));
+        // The shared atlas's LabPBR maps, for an entity stage that names `entity_normal_map` or
+        // `entity_specular_map`: only then does every stage's layout bind them.
+        if (report.stages.iter()).any(|s| s.kind == StageKind::Entity && s.entity_maps()) {
+            frame.set_entity_maps(device, queue, terrain.entity_maps);
+        }
+        let sun_path_rotation = report.sky.as_ref().map_or(0.0, |s| {
+            chosen_sun_path_rotation(s, &report.manifest.options, constants)
+        });
         frame.set_sun_path_rotation(sun_path_rotation);
+        // `[sky] moon_period`, unless its option is off.
+        frame.set_moon_period(report.sky.as_ref().and_then(|s| {
+            s.moon_period
+                .filter(|_| option_on(constants, s.moon_period_option.as_ref()))
+        }));
         // One buffer of light sources for every stage of a `[ray_tracing] lights = true` pack
         // whose files name them, on a device that traces: the passes' bind groups take it as
         // they are made. Its sources and worker wait for a pass that reads them (below).
@@ -480,9 +528,17 @@ impl NativePack {
                     vertex,
                     constants,
                     grid,
+                    material.filter(|_| s.stage).map(|material| {
+                        super::native_shadow::ShadowStage {
+                            material,
+                            data: &s.data,
+                        }
+                    }),
                 )
             })
             .transpose()?;
+        // The data targets are drawn into only while the stage runs; else they keep their 0.
+        frame.shadow_map.data_drawn = chosen.as_ref().is_some_and(|s| s.stage);
         // The mirror is drawn for a material that reads it, while `[reflection] option` is on.
         let option = report.reflection.as_ref().and_then(|r| r.option.as_ref());
         frame.reflects = report
@@ -541,7 +597,16 @@ impl NativePack {
                     report.manifest.sky.as_ref(),
                     &frame,
                 );
-                NativeSky::new(device, globals, (&frame, kept), stage, constants, format)
+                let scale = report.manifest.sky.as_ref().and_then(|s| s.scale);
+                NativeSky::new(
+                    device,
+                    globals,
+                    (&frame, kept),
+                    stage,
+                    constants,
+                    format,
+                    scale,
+                )
             })
             .transpose()?;
         check_cancelled(cancel)?;
@@ -594,6 +659,14 @@ impl NativePack {
         let entities = post.iter().any(CheckedStage::traces_entities);
         // The light sources, once for the pack: each pass that reads them binds them.
         let lights = frame.ray_lights.as_ref().map(|l| l.buffer.clone());
+        // The last deferred pass draws the world's picture, encoded as the frame holds it.
+        if let Some(last) = report.manifest.deferred_passes().checked_sub(1)
+            && let Some(stage) = (post.iter_mut())
+                .filter(|s| s.kind == StageKind::Post)
+                .nth(last)
+        {
+            super::native_post::draws_world(stage, frame.linear).map_err(BuildError::Refused)?;
+        }
         let scenes: Vec<(String, naga::Module)> = (post.iter_mut())
             .filter(|s| s.kind == StageKind::Post)
             .filter_map(|s| Some((s.label.clone(), s.scene.take()?)))
@@ -712,11 +785,16 @@ impl NativePack {
         if let (Some(r), Some(_)) = (&mut self.frame.ray_lights, &scene) {
             r.update(queue, frame.camera, (lights, min_y), light_revision);
         }
-        let Some(t) = &mut self.timing else {
-            return false;
-        };
-        t.begin(device, queue);
-        self.sky.is_some() && t.recording() && sky_visible && frame.skybox
+        // A small sky (`[sky] scale`) is drawn in a pass of its own, as is a timed frame's sky.
+        let small = (self.sky.as_mut())
+            .and_then(|s| s.small.as_mut())
+            .map(|s| s.world = size)
+            .is_some();
+        let timed = self.timing.as_mut().is_some_and(|t| {
+            t.begin(device, queue);
+            t.recording()
+        });
+        self.sky.is_some() && (timed || small) && sky_visible && frame.skybox
     }
 
     /// Binds the water mirror the renderer drew this frame, and outside the title screen
@@ -747,6 +825,13 @@ impl NativePack {
             [1, 1]
         };
         self.frame.fit_surface(device, size);
+        let albedo = self.material.as_ref().is_some_and(|m| m.writes_albedo);
+        if self
+            .frame
+            .fit_albedo(device, if albedo { size } else { [1, 1] })
+        {
+            self.post.refresh_albedo(&self.frame);
+        }
     }
 
     /// The rain and snow through the pack's weather stage, in the world pass after translucent
@@ -790,6 +875,37 @@ impl NativePack {
             self.timing.as_mut(),
             scene.as_ref(),
         );
+    }
+
+    /// `run_post`'s groups and kept resources made before the world draws, for its deferred
+    /// passes (`ExternalPipeline::prepare_deferred`). Whether it has any.
+    pub fn prepare_deferred(&mut self, post: WorldPost<'_>) -> bool {
+        let WorldPost {
+            device,
+            encoder,
+            world: (color, depth),
+            size,
+            display,
+            window,
+            scene,
+        } = post;
+        let scene = scene.and_then(|(scene, camera)| scene.traced(camera));
+        self.post.prepare_deferred(
+            device,
+            encoder,
+            (color, depth, &self.frame.surface_view),
+            size,
+            display,
+            window,
+            scene.as_ref(),
+            self.timing.as_mut(),
+        )
+    }
+
+    /// Its deferred passes over the world's colour, after `prepare_deferred` this frame.
+    pub fn run_deferred(&self, run: super::external::DeferredRun<'_>) {
+        let timing = self.timing.as_ref();
+        (self.post).run_deferred(run.device, run.encoder, run.world, run.size, timing);
     }
 
     /// The post stage's output after `run_post`: its tonemap onto the screen.
@@ -1225,6 +1341,200 @@ file = \"material.wgsl\"
     }
 
     /// A pack with a sky stage and the manifest's `stages` after it.
+    /// `[material] surface_albedo`: a pack whose material writes the albedo target, whose
+    /// entities write it under `[entity] surface` and whose post pass reads it builds on the
+    /// device (each pipeline's targets as the passes give them), and its terrain takes the
+    /// target, single-sampled.
+    #[test]
+    fn a_pack_with_the_albedo_target_builds_and_its_terrain_writes_it() {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (globals, empty) = terrain_layouts(&device);
+        let manifest = "schema = 1
+id = \"t\"
+name = \"T\"
+version = \"1\"
+api = \"0.2\"
+            [sky]
+file = \"sky.wgsl\"
+            [material]
+file = \"material.wgsl\"
+surface_albedo = true
+            [entity]
+file = \"entity.wgsl\"
+surface = true
+            [[post]]
+file = \"post.wgsl\"
+";
+        let files = [
+            (MANIFEST, manifest),
+            ("sky.wgsl", "fn sky(input: SkyInput) -> vec4<f32> { return input.color; }
+"),
+            (
+                "material.wgsl",
+                "fn material(input: MaterialInput) -> Surface {
+                     set_surface_albedo(input.albedo.rgb, input.light, input.ao);
+                     return Surface(input.albedo);
+}
+",
+            ),
+            (
+                "entity.wgsl",
+                "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }
+",
+            ),
+            (
+                "post.wgsl",
+                "fn post(input: PostInput) -> vec4<f32> {
+                     let a = albedo_at(vec2<i32>(input.pixel));
+                     return vec4<f32>(select(input.color.rgb, a.albedo, a.present), 1.0);
+}
+",
+            ),
+        ]
+        .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+        .into();
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        // The entities' groups as the renderer makes them, for the entity stage.
+        let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries,
+            })
+        };
+        let entities = layout(&super::super::native_entity::entity_entries());
+        let retained = layout(&[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }]);
+        let shape = TerrainShape {
+            entities: &entities,
+            retained_entities: &retained,
+            ..terrain_shape(&globals, &empty)
+        };
+        let built = NativePack::new(&device, &queue, &shape, report, &[], Default::default());
+        let pack = built.expect("the pack builds").0;
+        let layers = pack.terrain_layers().expect("a material stage");
+        assert!(layers.surface.is_some() && layers.albedo.is_some());
+        assert!(layers.msaa.is_none());
+        assert!(pack.entity_layers().is_some_and(|e| e.surface.is_some()));
+    }
+
+    /// An entity stage that reads the shared atlas's LabPBR maps builds, the material stage
+    /// beside it too (every stage's layout binds the two maps), with the maps and without.
+    #[test]
+    fn a_pack_whose_entities_read_the_atlas_maps_builds() {
+        use horizon_shader_api::{MANIFEST, Pack, check};
+        use wgpu::util::DeviceExt;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let (globals, empty) = terrain_layouts(&device);
+        let report = || {
+            let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\
+                            [sky]\nfile = \"sky.wgsl\"\n[material]\nfile = \"material.wgsl\"\n\
+                            [entity]\nfile = \"entity.wgsl\"\n";
+            let files = [
+                (MANIFEST, manifest),
+                ("sky.wgsl", "fn sky(input: SkyInput) -> vec4<f32> { return input.color; }\n"),
+                (
+                    "material.wgsl",
+                    "fn material(input: MaterialInput) -> Surface { return Surface(input.albedo); }\n",
+                ),
+                (
+                    "entity.wgsl",
+                    "fn entity(input: EntityInput) -> Surface {\n    \
+                     let n = entity_normal_map(input.uv);\n    \
+                     return Surface(vec4<f32>(input.albedo.rgb * n.b, entity_specular_map(input.uv).a));\n}\n",
+                ),
+            ]
+            .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
+            .into();
+            check(&Pack::from_files(files).unwrap()).unwrap()
+        };
+        let layout = |entries: &[wgpu::BindGroupLayoutEntry]| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries,
+            })
+        };
+        let entities = layout(&super::super::native_entity::entity_entries());
+        let retained = layout(&[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }]);
+        // A 16x16 atlas whose one texture has a normal map, as `set_shared_material_maps` uploads.
+        let built = crate::paged_maps::build(
+            (16, 16),
+            &[crate::paged_maps::SpriteMaps {
+                rect: [0, 0, 16, 16],
+                maps: [Some(vec![200; 16 * 16 * 4]), None],
+            }],
+            2048,
+        );
+        let map = built[0].as_ref().unwrap();
+        let normals = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: map.width,
+                    height: map.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &map.pixels,
+        );
+        for maps in [[None, None], [Some(&normals), None]] {
+            let report = report();
+            assert!(report.stages.iter().any(|s| s.entity_maps()));
+            let shape = TerrainShape {
+                entities: &entities,
+                retained_entities: &retained,
+                entity_maps: maps,
+                ..terrain_shape(&globals, &empty)
+            };
+            let built = NativePack::new(&device, &queue, &shape, report, &[], Default::default());
+            let pack = built.expect("the pack builds").0;
+            assert!(pack.terrain_layers().is_some() && pack.entity_layers().is_some());
+        }
+    }
+
     fn pack(stages: &str) -> horizon_shader_api::Report {
         use horizon_shader_api::{MANIFEST, Pack, check};
         let manifest = format!(
@@ -1330,6 +1640,7 @@ file = \"material.wgsl\"
             retained_entities: empty,
             weather_groups: [empty, empty],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
         }
     }
@@ -1384,6 +1695,7 @@ file = \"material.wgsl\"
         });
         let shape = TerrainShape {
             pbr: Some(&pbr),
+            entity_maps: [None, None],
             looks: Some(&looks),
             entities: &entities,
             ..terrain_shape(&globals, &empty)
@@ -1839,6 +2151,7 @@ file = \"material.wgsl\"
             retained_entities: &retained,
             weather_groups: [&empty, &empty],
             pbr: None,
+            entity_maps: [None, None],
             looks: None,
         };
         let build = |entity: &str| {

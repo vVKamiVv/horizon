@@ -273,6 +273,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         glowing: &[],
         dynamic_lights: &[],
         colored_lights: &[],
+        dynamic_light_grid: None,
         emissive_layers: &[],
         clouds: None,
         lightning: Default::default(),

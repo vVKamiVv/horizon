@@ -616,6 +616,28 @@ fn the_entity_stage_is_checked_like_the_material_s() {
     );
 }
 
+/// `EntityInput.entity_material` is there for a pack whose files name it, and only then.
+#[test]
+fn an_entity_stage_has_its_material_id_where_it_names_it() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n                     return Surface(input.albedo * f32(input.entity_material));\n}\n";
+    let report = entity_pack(reads).unwrap();
+    assert!(report.stages[0].entity_material());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_material());
+}
+
+/// `entity_normal_map` and `entity_specular_map` are there for a pack whose files name one, which
+/// the renderer then binds (`entity_maps`), and only then: elsewhere they are unknown names.
+#[test]
+fn an_entity_stage_has_the_atlas_maps_where_it_names_them() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n    \
+                 let n = entity_normal_map(input.uv);\n    \
+                 return Surface(input.albedo * entity_specular_map(input.uv).r * n.b);\n}\n";
+    assert!(entity_pack(reads).unwrap().stages[0].entity_maps());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_maps());
+}
+
 /// A pack with `[ray_tracing]` whose post pass is `post`.
 fn traced(post: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
     post_pack(post, TONEMAP, "[ray_tracing]\n")
@@ -1012,7 +1034,8 @@ fn a_material_stage_that_doesn_t_trace_is_built_as_before() {
     let report = traced_material(quiet, "", &[]).unwrap();
     assert!(report.stages[0].scene.is_none() && report.stages[0].scene_source.is_none());
     // Its composition before `trace` reached the material stage, from the same pack with a
-    // post pass (which `[ray_tracing]` needed then), but for the frame's fog fields since.
+    // post pass (which `[ray_tracing]` needed then), but for the frame's fog fields and
+    // `set_surface`'s packed layout since.
     let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
                     [material]\nfile = \"material.wgsl\"\n[[post]]\nfile = \"post.wgsl\"\n\
                     [tonemap]\nfile = \"tonemap.wgsl\"\n[ray_tracing]\n";
@@ -1028,7 +1051,7 @@ fn a_material_stage_that_doesn_t_trace_is_built_as_before() {
     let composed = horizon_shader_api::compose(&pack, StageKind::Material, "material.wgsl");
     assert_eq!(
         horizon_shader_api::package::sha256_hex(composed.text.as_bytes()),
-        "b60d3c32cdaa469cdff8b8b746769b88229fbd0ad0cc89a757a17b3d51cf1b49"
+        "185f65d49a63c481f0397f801ae582cafcdd32e937ba0cb708e40d129cfe8b6b"
     );
     // Without the key `trace` is the pack's own name, in the material stage too.
     let own = "fn trace(c: vec4<f32>) -> vec4<f32> { return c; }\n\
@@ -1373,10 +1396,10 @@ fn a_traced_pack_that_doesn_t_name_ray_entity_composes_as_before() {
     assert_eq!(
         hashes,
         [
-            "799b33836c979da0988245348c9d7ed9bb42b16f499794e7dcfc711b9fadc7cd",
-            "dccdd1f28f0ea7624e8a4c006f80196bf2311c61dc116e29ae33878c97ac0a06",
-            "e646501b8bcd9097579a8bcb14e11710439d85617dfc61b044bde4e0490c8681",
-            "6c25d87e7bd62b1d8ba9fccc35d6ef6426a845e344e3bf45c197afdf1bdb7db2",
+            "9efff6254739b014fb603036661c263d91b226f8f88592c93ca08adb65cd63e7",
+            "ea65a3d73fabe3a81ba757255fef0ab13b37a8eb83fac62cd93a2af6f87553c6",
+            "ea4684793d3a470de6575b0c3b42e10561902b03c161a1ac413a74e0d710998a",
+            "e6f8da287bd523b064949d96fd12fcc173015c5a75792ab7eae521735ff3d127",
         ]
     );
 }
@@ -1417,10 +1440,10 @@ fn a_traced_pack_that_reads_no_hit_look_composes_as_before() {
     assert_eq!(
         hashes,
         [
-            "4f8521322a8e7da2f5eef9345eafa5e0a03329d460e7ccfdb5dc7c30de5e0342",
-            "cf83d4f5161d6cff5cce8e868f0e683533f088620d14a442b154b098c7f77682",
-            "dd8aade96c75cdd11a2866b8ab9164c7a7d36355d317dc527de0b1eba4f4880c",
-            "1e944762ceee869009feb9a014806d08aa635aa706fb2683cdf1b28e4b325880",
+            "6ab3f930a471136837d57dc0b374d380162538d15ec9d643f19e0d3ad1019609",
+            "c391dc01ae1909814669ab3e628e4f6309e635d621eece49aeb5d35917b150cc",
+            "d94f70ed2d00bd13fd93188e85c2aea112c8704459ec1e67ef12c2f0760e657f",
+            "29945fdc36378cefb9db5286439d80d95752693a445978b4ba3e44da9782f49b",
         ]
     );
 }

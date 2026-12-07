@@ -95,12 +95,16 @@ impl Primaries {
         }
     }
 }
-/// Full-screen passes a pack may chain.
-pub const MAX_POST_PASSES: usize = 12;
+/// Full-screen passes a pack may chain, deferred ones (`[[post]] deferred`) and the rest each: as
+/// Iris's 100 `deferred` and 100 `composite` programs. A timed frame's stamps hold both with
+/// Horizon's own passes (`pack_timing::CAPACITY`).
+pub const MAX_POST_PASSES: usize = 100;
 /// Options a pack may declare.
 pub const MAX_OPTIONS: usize = 64;
 /// Settings pages a pack may declare, and the items one page may hold.
 pub const MAX_PAGES: usize = 32;
+/// `[[profiles]]` entries a manifest may declare.
+pub const MAX_PROFILES: usize = 16;
 pub const MAX_PAGE_ITEMS: usize = 64;
 /// The most GPU time a pack may declare for itself, in milliseconds.
 pub const MAX_GPU_MS: f32 = 16.0;
@@ -108,9 +112,20 @@ pub const MAX_GPU_MS: f32 = 16.0;
 pub const MAX_MATERIALS: usize = 1024;
 /// `[[textures]]` a pack may declare, and the side of the largest.
 pub const MAX_TEXTURES: usize = 8;
-pub const MAX_TEXTURE_SIZE: u32 = 2048;
+pub const MAX_TEXTURE_SIZE: u32 = 4096;
+/// The largest side of a 3D `[[textures]]` entry, slices included.
+pub const MAX_TEXTURE_3D_SIZE: u32 = 256;
 /// `[[lights]]` entries a manifest may declare.
 pub const MAX_LIGHTS: usize = 256;
+/// `[[dimensions]]` entries a manifest may declare.
+pub const MAX_DIMENSIONS: usize = 64;
+/// `[[biomes]]` entries a manifest may declare.
+pub const MAX_BIOMES: usize = 256;
+/// `[[entity_materials]]` entries a manifest may declare.
+pub const MAX_ENTITY_MATERIALS: usize = 64;
+/// The highest `[[entity_materials]]` id: the 16 bits the entity entries keep it in (from bit 16
+/// of their flags, above the tier's 8).
+pub const MAX_ENTITY_MATERIAL_ID: u32 = 65535;
 /// `[[particle_lights]]` entries a manifest may declare.
 pub const MAX_PARTICLE_LIGHTS: usize = 32;
 /// Sprite tags a pack may declare: the bits of `MaterialInput.tags`.
@@ -152,6 +167,17 @@ pub struct Manifest {
     /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
     /// `scene_surface` where an entity shows, as the material stage does for solid terrain.
     pub entity_surface: bool,
+    /// 0.2, `[material] surface_material`: the material stage gets `set_surface_material`, the
+    /// LabPBR values and an id of `scene_surface` beside `set_surface`'s.
+    pub surface_material: bool,
+    /// 0.2, `[material] surface_albedo`: the material stage gets `set_surface_albedo`, and the
+    /// post stage `scene_albedo` and `albedo_at`: a second target with the colour before light,
+    /// the lightmap and ambient occlusion where `scene_surface` has its point.
+    pub surface_albedo: bool,
+    /// 0.2, `[frame] dynamic_lights`: the material and entity stages get `dynamic_light_volume`
+    /// and `dynamic_light`, the light of held and dropped light-giving items and burning entities
+    /// as it spreads round walls, and Horizon fills it while the pack runs.
+    pub dynamic_lights: bool,
     /// `[frame] fog`.
     pub fog: Fog,
     /// `[frame] jitter`.
@@ -160,6 +186,9 @@ pub struct Manifest {
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
     pub pages: Vec<OptionPage>,
+    /// `[[profiles]]`: sets of option values the settings' Profile button steps through, in
+    /// order (OptiFine's and Iris's `profile.<name>`).
+    pub profiles: Vec<OptionProfile>,
     /// Sprite tags the material stage reads, in bit order.
     pub tags: Vec<SpriteTag>,
     /// Material ids by sprite: the first entry with a matching pattern wins.
@@ -172,6 +201,15 @@ pub struct Manifest {
     /// Particles that join the frame's coloured lights (`MaterialInput.colored_light`): the first
     /// entry naming a particle wins.
     pub particle_lights: Vec<ParticleLight>,
+    /// `frame.dimension_key` by the dimension's name: the first entry with a matching pattern
+    /// wins (`dimension_key`).
+    pub dimensions: Vec<DimensionKey>,
+    /// `frame.biome_key` by the biome's name: the first entry with a matching pattern wins
+    /// (`biome_key`).
+    pub biomes: Vec<BiomeKey>,
+    /// `EntityInput.entity_material` by the entity's type or the block entity's block: the first
+    /// entry with a matching pattern wins (`entity_material`).
+    pub entity_materials: Vec<EntityMaterial>,
     pub budget: Budget,
     /// When the material stage's water mirror (`reflection`) is drawn.
     pub reflection: Option<Reflection>,
@@ -269,7 +307,36 @@ pub struct Shadow {
     /// replaces `distance`.
     #[serde(default)]
     pub distance_option: Option<String>,
+    /// `stage = true`: the material stage's files define
+    /// `fn shadow(input: ShadowInput) -> vec4<f32>`, run for every texel of what casts into the
+    /// map (Iris's shadow programs): `discard` lets the light through there, and what it returns
+    /// goes to the first of `data`.
+    #[serde(default)]
+    pub stage: bool,
+    /// An option, if any, that `stage` runs only while it is not 0: off, the shadow pass is the
+    /// engine's own (and the Shadow Cache may keep it), and the `data` targets hold 0.
+    #[serde(default)]
+    pub stage_option: Option<String>,
+    /// The targets `shadow` writes at the map's size, 2 at most (Iris's `shadowcolor0/1`): the
+    /// first what it returns, the second what it gives `set_shadow_data1`. The material, entity
+    /// and post stages read them as `shadow_data0` and `shadow_data1`.
+    #[serde(default)]
+    pub data: Vec<ShadowData>,
 }
+
+/// The format of a `[shadow] data` target.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum ShadowData {
+    /// 8 bits a channel, 0..1.
+    #[serde(rename = "rgba8")]
+    Rgba8,
+    /// Half floats.
+    #[serde(rename = "rgba16f")]
+    Rgba16f,
+}
+
+/// `[shadow] data`'s most targets.
+pub const MAX_SHADOW_DATA: usize = 2;
 
 impl Default for Shadow {
     /// `[shadow]` with no keys.
@@ -281,6 +348,9 @@ impl Default for Shadow {
             option: None,
             resolution_option: None,
             distance_option: None,
+            stage: false,
+            stage_option: None,
+            data: Vec::new(),
         }
     }
 }
@@ -340,6 +410,59 @@ pub struct PackTexture {
     pub linear: bool,
     /// Coordinates outside 0..1 repeat the image (else they clamp to its edges).
     pub repeat: bool,
+    /// The slices of a 3D texture (`texture_3d<f32>`), 1 for a 2D one: a PNG holds them
+    /// stacked top to bottom, a raw file one after another.
+    pub depth: u32,
+    /// What a texel holds: `Rgba8` for a PNG, the manifest's `format` for a raw file.
+    pub format: TextureFormat,
+    /// A raw file's width and height in texels (`size`); `None` for a PNG, sized by its own.
+    pub size: Option<[u32; 2]>,
+}
+
+/// `[[textures]] format`: the texel layout of a raw (`.bin`) texture, little-endian, rows from
+/// the top (Iris's raw textures' formats, the ones wgpu filters or reads alike everywhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureFormat {
+    R8,
+    Rg8,
+    Rgba8,
+    R16f,
+    Rg16f,
+    Rgba16f,
+    R32f,
+    Rg32f,
+    Rgba32f,
+}
+
+impl TextureFormat {
+    pub const NAMES: [(&'static str, Self); 9] = [
+        ("r8", Self::R8),
+        ("rg8", Self::Rg8),
+        ("rgba8", Self::Rgba8),
+        ("r16f", Self::R16f),
+        ("rg16f", Self::Rg16f),
+        ("rgba16f", Self::Rgba16f),
+        ("r32f", Self::R32f),
+        ("rg32f", Self::Rg32f),
+        ("rgba32f", Self::Rgba32f),
+    ];
+
+    /// Bytes a texel takes.
+    pub fn bytes(self) -> u32 {
+        match self {
+            Self::R8 => 1,
+            Self::Rg8 | Self::R16f => 2,
+            Self::Rgba8 | Self::Rg16f | Self::R32f => 4,
+            Self::Rgba16f | Self::Rg32f => 8,
+            Self::Rgba32f => 16,
+        }
+    }
+
+    /// 32-bit floats aren't filtered everywhere: those take `filter = "nearest"`, and the stage
+    /// samples them with a non-filtering sampler.
+    pub fn filterable(self) -> bool {
+        !matches!(self, Self::R32f | Self::Rg32f | Self::Rgba32f)
+    }
 }
 
 /// `[[particle_lights]]`: `particles` (names, as `firefly` or `minecraft:firefly`) light what's
@@ -350,6 +473,86 @@ pub struct ParticleLight {
     pub particles: Vec<String>,
     pub color: [f32; 3],
     pub reach: f32,
+}
+
+/// `[[dimensions]]`: `frame.dimension_key` is `key` in the dimensions `dimensions` names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DimensionKey {
+    /// 1 or more: 0 is the key of a dimension no entry names.
+    pub key: u32,
+    /// Dimension names such as `minecraft:the_nether` (the namespace defaults to `minecraft`),
+    /// each with any number of `*` matching any run of characters.
+    pub dimensions: Vec<String>,
+}
+
+/// The `key` of the first of `dimensions` whose patterns match the dimension `name`
+/// (`namespace:path`), 0 when none does.
+pub fn dimension_key(dimensions: &[DimensionKey], name: &str) -> u32 {
+    dimensions
+        .iter()
+        .find(|d| {
+            d.dimensions
+                .iter()
+                .any(|pattern| sprite_matches(pattern, name))
+        })
+        .map_or(0, |d| d.key)
+}
+
+/// `[[biomes]]`: `frame.biome_key` is `key` in the biomes `biomes` names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BiomeKey {
+    /// 1 or more: 0 is the key of a biome no entry names.
+    pub key: u32,
+    /// Biome names such as `minecraft:swamp` (the namespace defaults to `minecraft`), each with
+    /// any number of `*` matching any run of characters (`*_ocean`).
+    pub biomes: Vec<String>,
+}
+
+/// The `key` of the first of `biomes` whose patterns match the biome `name` (`namespace:path`),
+/// 0 when none does.
+pub fn biome_key(biomes: &[BiomeKey], name: &str) -> u32 {
+    biomes
+        .iter()
+        .find(|b| b.biomes.iter().any(|pattern| sprite_matches(pattern, name)))
+        .map_or(0, |b| b.key)
+}
+
+/// `[[entity_materials]]`: `EntityInput.entity_material` is `id` on the entities of the types
+/// `entities` names, the block entities of the blocks `block_entities` names and the dropped,
+/// framed and displayed items `items` names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EntityMaterial {
+    /// 1 to `MAX_ENTITY_MATERIAL_ID`: 0 is the id of what no entry names.
+    pub id: u32,
+    /// Entity types such as `minecraft:spider` (the namespace defaults to `minecraft`), each with
+    /// any number of `*` matching any run of characters.
+    #[serde(default)]
+    pub entities: Vec<String>,
+    /// Blocks such as `minecraft:chest` or `*_sign`, as `entities`.
+    #[serde(default)]
+    pub block_entities: Vec<String>,
+    /// Items such as `minecraft:diamond_sword` or `*_ingot`, as `entities`.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// The `id` of the first of `materials` naming `name` (`namespace:path`) as what `kind` draws,
+/// numbered as `EntityInput.kind`: an entity type (0), a block entity's block (1) or an item (2);
+/// 0 when none does, and for every other kind.
+pub fn entity_material(materials: &[EntityMaterial], name: &str, kind: u32) -> u32 {
+    let names = |m: &EntityMaterial| {
+        let patterns = match kind {
+            0 => &m.entities,
+            1 => &m.block_entities,
+            2 => &m.items,
+            _ => return false,
+        };
+        patterns.iter().any(|pattern| sprite_matches(pattern, name))
+    };
+    materials.iter().find(|m| names(m)).map_or(0, |m| m.id)
 }
 
 /// `[[lights]]`: the colour of the block light from some blocks, as the material stage reads
@@ -465,6 +668,14 @@ pub struct Stage {
     /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
     #[serde(default)]
     pub surface: Option<bool>,
+    /// 0.2, the material stage only: whether it gets `set_surface_material` (false when
+    /// absent), `Manifest::surface_material`.
+    #[serde(default)]
+    pub surface_material: Option<bool>,
+    /// 0.2, the material stage only: whether it gets `set_surface_albedo` and the post stage
+    /// `albedo_at` (false when absent), `Manifest::surface_albedo`.
+    #[serde(default)]
+    pub surface_albedo: Option<bool>,
     /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
     /// a pack whose sky draws its own.
     #[serde(default)]
@@ -487,8 +698,24 @@ pub struct Stage {
     /// and stars Minecraft draws over the sky. Within `SUN_PATH_ROTATIONS`.
     #[serde(default)]
     pub sun_path_rotation: Option<f32>,
-    /// A post pass only: its target's size against the world's, 1, 0.5 or 0.25 (1 when
-    /// absent); below 1 the pass writes an `output`.
+    /// The sky stage only: an int option, or a choice of numbers, whose value replaces
+    /// `sun_path_rotation` (each within `SUN_PATH_ROTATIONS`), if any: the player picks the tilt.
+    #[serde(default)]
+    pub sun_path_rotation_option: Option<String>,
+    /// The sky stage only: the days the moon takes to fall a whole turn behind the sun, for a
+    /// pack whose moon keeps its own orbit (none when absent: Minecraft's moon, opposite the
+    /// sun). Full at noon of day 0 and new, on the sun, at noon of day `moon_period / 2`. It
+    /// moves `moon_direction`, `light_direction` by night and the shadow camera with it. Within
+    /// `MOON_PERIODS`.
+    #[serde(default)]
+    pub moon_period: Option<f32>,
+    /// The sky stage only: an option `moon_period` holds while it is not 0 (a bool on, a number
+    /// other than 0), if any; while it is 0 the moon is Minecraft's.
+    #[serde(default)]
+    pub moon_period_option: Option<String>,
+    /// A post pass, or the sky stage: its target's size against the world's, 1, 0.5 or 0.25 (1
+    /// when absent); below 1 a post pass writes an `output`, and the sky is drawn that small and
+    /// stretched over the world.
     #[serde(default)]
     pub scale: Option<f32>,
     /// A post pass only: the pack target it writes in place of the chain of passes. The
@@ -499,6 +726,12 @@ pub struct Stage {
     /// 0.2, a `[[post]]` entry only: a compute dispatch in the chain, not a pass that draws.
     #[serde(default)]
     pub compute: bool,
+    /// 0.2, a raster `[[post]]` pass only: it runs where the world stops before translucent
+    /// terrain (Iris's `deferred` programs), not after the world. The deferred passes come first
+    /// in `[[post]]`; the last of them draws the world's picture, which translucent terrain,
+    /// and the passes after, then draw over (`Manifest::deferred_passes`).
+    #[serde(default)]
+    pub deferred: bool,
     /// 0.2, a compute pass only (`compute = true`, `[[before_world]]`): its invocations.
     #[serde(default)]
     pub dispatch: Option<crate::kept::Dispatch>,
@@ -511,12 +744,20 @@ pub struct Stage {
     /// 0.2, a compute pass only: the `[[resource]]` names it writes.
     #[serde(default)]
     pub writes: Vec<String>,
+    /// 0.2, a `[[post]]` or `[[before_world]]` entry only: an option the pass runs while it is
+    /// on (a bool on, a number other than 0), if any. While it is off the pass is left out: the
+    /// chain goes on from the picture before it, and its `output` keeps what it held (zeros).
+    /// Not on the last pass of the deferred passes or of the rest, which draw their picture.
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 /// The scales a post pass may draw at.
 pub const POST_SCALES: [f32; 3] = [1.0, 0.5, 0.25];
 /// The tilts `[sky] sun_path_rotation` may take, in degrees.
 pub const SUN_PATH_ROTATIONS: std::ops::RangeInclusive<f32> = -90.0..=90.0;
+/// The days `[sky] moon_period` may take.
+pub const MOON_PERIODS: std::ops::RangeInclusive<f32> = 1.0..=1000.0;
 /// The most `[[post]] output`s a pack may write: bindings 32 to 47, below the scene's.
 pub const MAX_POST_TARGETS: usize = 16;
 /// The memory a pack's post targets may take, in render-size `rgba16float` textures: an
@@ -575,6 +816,95 @@ pub enum PageItem {
     Page(usize),
     /// `""`: an empty slot.
     Empty,
+    /// `"profile"`: the Profile button, on a pack with `[[profiles]]`.
+    Profile,
+}
+
+/// `[[profiles]]`: a named set of option values (OptiFine's and Iris's `profile.<name>`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptionProfile {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// The options it sets, by index in `Manifest::options`, with their values as
+    /// `OptionKind::default_constant` gives them; the options it leaves out keep theirs.
+    pub values: Vec<(usize, f64)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    values: toml::Table,
+}
+
+/// `[[profiles]]` checked against the pack's `options`: a unique id, a name, and for each option
+/// it names a value of the option's type in its range (a choice by its value's name).
+fn read_profiles(
+    raw: Vec<RawProfile>,
+    options: &[PackOption],
+) -> Result<Vec<OptionProfile>, String> {
+    if raw.len() > MAX_PROFILES {
+        return Err(format!(
+            "{} [[profiles]]; a pack may declare {MAX_PROFILES}",
+            raw.len()
+        ));
+    }
+    let mut out: Vec<OptionProfile> = Vec::with_capacity(raw.len());
+    for p in raw {
+        let fail = |e: String| format!("profile {:?}: {e}", p.id);
+        if !pack_identifier(&p.id) {
+            return Err(fail(
+                "the id must be a letter, then letters, digits or _, up to 64".into(),
+            ));
+        }
+        if out.iter().any(|q| q.id == p.id) {
+            return Err(fail("is declared twice".into()));
+        }
+        if p.name.trim().is_empty() {
+            return Err(fail("needs a name".into()));
+        }
+        if p.values.is_empty() {
+            return Err(fail("sets no option".into()));
+        }
+        let mut values = Vec::with_capacity(p.values.len());
+        for (id, value) in &p.values {
+            let Some(i) = options.iter().position(|o| o.id == *id) else {
+                return Err(fail(format!("no option {id:?}")));
+            };
+            let bad = || fail(format!("{id} = {value} isn't one of the option's values"));
+            let number = value
+                .as_float()
+                .or_else(|| value.as_integer().map(|v| v as f64));
+            let v = match &options[i].kind {
+                OptionKind::Bool { .. } => f64::from(u8::from(value.as_bool().ok_or_else(bad)?)),
+                OptionKind::Float { min, max, .. } => number
+                    .filter(|v| (f64::from(*min)..=f64::from(*max)).contains(v))
+                    .ok_or_else(bad)?,
+                OptionKind::Int { min, max, .. } => value
+                    .as_integer()
+                    .filter(|v| (i64::from(*min)..=i64::from(*max)).contains(v))
+                    .ok_or_else(bad)? as f64,
+                OptionKind::Choice { values, .. } => {
+                    let named = value
+                        .as_str()
+                        .and_then(|s| values.iter().position(|v| v == s));
+                    named.ok_or_else(bad)? as f64
+                }
+            };
+            values.push((i, v));
+        }
+        out.push(OptionProfile {
+            id: p.id,
+            name: p.name,
+            description: p.description,
+            values,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -615,6 +945,8 @@ struct Raw {
     #[serde(default)]
     pages: Vec<RawPage>,
     #[serde(default)]
+    profiles: Vec<RawProfile>,
+    #[serde(default)]
     tags: Vec<SpriteTag>,
     #[serde(default)]
     materials: Vec<Material>,
@@ -624,6 +956,12 @@ struct Raw {
     lights: Vec<LightColor>,
     #[serde(default)]
     particle_lights: Vec<ParticleLight>,
+    #[serde(default)]
+    dimensions: Vec<DimensionKey>,
+    #[serde(default)]
+    biomes: Vec<BiomeKey>,
+    #[serde(default)]
+    entity_materials: Vec<EntityMaterial>,
     #[serde(default)]
     budget: RawBudget,
     reflection: Option<Reflection>,
@@ -664,6 +1002,7 @@ struct RawFrame {
     primaries: Option<String>,
     fog: Option<String>,
     jitter: Option<RawJitter>,
+    dynamic_lights: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -724,6 +1063,78 @@ pub(crate) fn target_name(name: &str) -> bool {
         && !name.starts_with("horizon_")
 }
 
+/// `[[post]] deferred`: raster passes only, first in `[[post]]`, never all of it (the last pass
+/// draws the picture after the world), and the last of them draws the world: no `output` or
+/// `scale`.
+fn check_deferred(post: &[Stage]) -> Result<(), String> {
+    if let Some(p) = post.iter().find(|p| p.deferred && p.compute) {
+        return Err(format!(
+            "{}: a compute pass can't be deferred: deferred passes draw",
+            p.file
+        ));
+    }
+    let deferred = post.iter().take_while(|p| p.deferred).count();
+    if let Some(p) = post[deferred..].iter().find(|p| p.deferred) {
+        return Err(format!(
+            "{}: the deferred [[post]] passes come first, before every other entry",
+            p.file
+        ));
+    }
+    if deferred > 0 && deferred == post.len() {
+        return Err(format!(
+            "{}: the last [[post]] pass draws the picture after the world: it can't be deferred",
+            post[deferred - 1].file
+        ));
+    }
+    if let Some(p) = deferred.checked_sub(1).map(|i| &post[i])
+        && (p.output.is_some() || p.scale.is_some())
+    {
+        return Err(format!(
+            "{}: the last deferred pass draws the world: no `output` or `scale`",
+            p.file
+        ));
+    }
+    Ok(())
+}
+
+/// `when`: on `[[post]]`, `[[before_world]]` and `[[resource]]` entries only, naming an option,
+/// and not on the last pass of the deferred passes or of the rest: each draws its picture.
+fn check_when<'a>(
+    mut others: impl Iterator<Item = &'a Stage>,
+    post: &[Stage],
+    kept: &crate::kept::Kept,
+    options: &[PackOption],
+) -> Result<(), String> {
+    if others.any(|s| s.when.is_some()) {
+        return Err("`when` is a key of [[post]], [[before_world]] and [[resource]] only".into());
+    }
+    let passes = (post.iter().chain(&kept.before_world))
+        .map(|s| (s.file.as_str(), &s.when))
+        .chain(kept.resources.iter().map(|r| (r.name.as_str(), &r.when)));
+    for (what, when) in passes {
+        if let Some(id) = when
+            && !options.iter().any(|o| o.id == *id)
+        {
+            return Err(format!("{what}: when = {id:?} is no option"));
+        }
+    }
+    let raster: Vec<&Stage> = post.iter().filter(|p| !p.compute).collect();
+    let deferred = raster.iter().take_while(|p| p.deferred).count();
+    let last = [deferred.checked_sub(1), raster.len().checked_sub(1)];
+    if let Some(p) = last
+        .into_iter()
+        .flatten()
+        .map(|i| raster[i])
+        .find(|p| p.when.is_some())
+    {
+        return Err(format!(
+            "{}: the last pass of the deferred passes or of the rest draws its picture: no `when`",
+            p.file
+        ));
+    }
+    Ok(())
+}
+
 /// `[[post]] scale` and `output`: scales from `POST_SCALES`, below 1 only with an output,
 /// the last pass drawing the picture itself, outputs named as WGSL names no other resource
 /// takes (under `[ray_tracing]`, `ray_tracing`, nor its functions'; under `[motion]`, nor the
@@ -737,6 +1148,7 @@ fn check_post_targets(
     kept: &[crate::kept::Resource],
 ) -> Result<(), String> {
     let kept_targets = crate::kept::kept_targets(post, kept)?;
+    check_deferred(post)?;
     let mut targets: Vec<(&str, f32)> = Vec::new();
     for (i, p) in post.iter().enumerate() {
         let scale = p.scale.unwrap_or(1.0);
@@ -937,14 +1349,64 @@ impl Manifest {
         if raw
             .sky
             .iter()
-            .chain(&raw.material)
+            .chain(&raw.entity)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.surface_material.is_some())
+        {
+            return Err(err("`surface_material` is a key of [material] only".into()));
+        }
+        let surface_material = raw.material.as_ref().and_then(|s| s.surface_material) == Some(true);
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.entity)
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.surface_albedo.is_some())
+        {
+            return Err(err("`surface_albedo` is a key of [material] only".into()));
+        }
+        let surface_albedo = raw.material.as_ref().and_then(|s| s.surface_albedo) == Some(true);
+        let dynamic_lights = raw.frame.as_ref().and_then(|f| f.dynamic_lights) == Some(true);
+        if raw
+            .material
+            .iter()
             .chain(&raw.vertex)
             .chain(&raw.tonemap)
             .chain(&raw.entity)
             .chain(&raw.before_world)
             .any(|s| s.scale.is_some() || s.output.is_some())
+            || raw.sky.iter().any(|s| s.output.is_some())
         {
-            return Err(err("`scale` and `output` are keys of [[post]] only".into()));
+            return Err(err(
+                "`scale` and `output` are keys of [[post]] only (and `scale` of [sky])".into(),
+            ));
+        }
+        if (raw.material.iter())
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.sky)
+            .chain(&raw.before_world)
+            .any(|s| s.deferred)
+        {
+            return Err(err("`deferred` is a key of [[post]] only".into()));
+        }
+        // `[sky] scale`: the sky is drawn at that share of the world's size and stretched over it.
+        if let Some(scale) = raw.sky.as_ref().and_then(|s| s.scale)
+            && !POST_SCALES.contains(&scale)
+        {
+            return Err(err(format!(
+                "[sky] scale {scale} is not one of {POST_SCALES:?}"
+            )));
         }
         // Compute keys: `[[post]]` and `[[before_world]]` only, and `reads` the drawn stages'
         // too, which `kept::check` reads.
@@ -1011,9 +1473,16 @@ impl Manifest {
         if raw.post_opaque && passes == 0 {
             return Err(err("post_opaque needs a raster [[post]] pass".into()));
         }
-        if passes > MAX_POST_PASSES {
+        let deferred = raw.post.iter().filter(|p| !p.compute && p.deferred).count();
+        if deferred > MAX_POST_PASSES {
             return Err(err(format!(
-                "{passes} post passes; a pack may chain {MAX_POST_PASSES}"
+                "{deferred} deferred post passes; a pack may chain {MAX_POST_PASSES}"
+            )));
+        }
+        if passes - deferred > MAX_POST_PASSES {
+            return Err(err(format!(
+                "{} post passes; a pack may chain {MAX_POST_PASSES} besides its deferred ones",
+                passes - deferred
             )));
         }
         let stages = raw
@@ -1041,6 +1510,9 @@ impl Manifest {
                 || s.moon.is_some()
                 || s.stars.is_some()
                 || s.sun_path_rotation.is_some()
+                || s.sun_path_rotation_option.is_some()
+                || s.moon_period.is_some()
+                || s.moon_period_option.is_some()
         };
         if raw
             .material
@@ -1054,7 +1526,8 @@ impl Manifest {
             .any(sky_only)
         {
             return Err(err(
-                "`clouds`, `sun`, `moon`, `stars` and `sun_path_rotation` are keys of [sky] only"
+                "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+                 `moon_period` and `moon_period_option` are keys of [sky] only"
                     .into(),
             ));
         }
@@ -1132,6 +1605,16 @@ impl Manifest {
             if m.sprites.is_empty() && m.blocks.is_empty() || listed.clone().any(String::is_empty) {
                 return Err(err(format!("material {}: needs sprites or blocks", m.id)));
             }
+            if let Some(tag) = m
+                .blocks
+                .iter()
+                .find(|b| matches!(b.as_str(), "#" | "#minecraft:"))
+            {
+                return Err(err(format!(
+                    "material {}: the tag {tag:?} has no name",
+                    m.id
+                )));
+            }
             if let Some(block) = m.blocks.iter().find(|b| b.contains(char::is_whitespace)) {
                 return Err(err(format!(
                     "material {}: the block {block:?} has a space in it",
@@ -1146,7 +1629,8 @@ impl Manifest {
                 )));
             }
         }
-        let pages = check_pages(raw.pages, &options).map_err(err)?;
+        let profiles = read_profiles(raw.profiles, &options).map_err(err)?;
+        let pages = check_pages(raw.pages, &options, !profiles.is_empty()).map_err(err)?;
         if raw.textures.len() > MAX_TEXTURES {
             return Err(err(format!(
                 "{} [[textures]]; a pack may declare {MAX_TEXTURES}",
@@ -1164,11 +1648,49 @@ impl Manifest {
                     t.id
                 )));
             }
-            if !crate::package::plain_path(&t.file) || !t.file.ends_with(".png") {
+            let raw_file = t.file.ends_with(".bin");
+            if !crate::package::plain_path(&t.file) || !(t.file.ends_with(".png") || raw_file) {
                 return Err(err(format!(
-                    "{:?} is not a plain path to a .png file",
+                    "{:?} is not a plain path to a .png or .bin file",
                     t.file
                 )));
+            }
+            let fail = |e: String| err(format!("texture {:?}: {e}", t.id));
+            let format = match (t.format.as_deref(), raw_file) {
+                (None | Some("rgba8"), false) => TextureFormat::Rgba8,
+                (Some(f), false) => return Err(fail(format!("a PNG is rgba8, not {f:?}"))),
+                (None, true) => return Err(fail("a .bin file needs a format".into())),
+                (Some(f), true) => match TextureFormat::NAMES.iter().find(|(n, _)| *n == f) {
+                    Some(&(_, format)) => format,
+                    None => {
+                        let names = TextureFormat::NAMES.map(|(n, _)| n).join(", ");
+                        return Err(fail(format!("format {f:?}: one of {names}")));
+                    }
+                },
+            };
+            let size = match (t.size, raw_file) {
+                (Some(_), false) => return Err(fail("a PNG has its own size".into())),
+                (None, true) => {
+                    return Err(fail("a .bin file needs size = [width, height]".into()));
+                }
+                (size, _) => size,
+            };
+            let depth = t.depth.unwrap_or(1);
+            let largest = if depth > 1 {
+                MAX_TEXTURE_3D_SIZE
+            } else {
+                MAX_TEXTURE_SIZE
+            };
+            if depth == 0 || depth > largest {
+                return Err(fail(format!("depth {depth}: 1 to {MAX_TEXTURE_3D_SIZE}")));
+            }
+            if let Some([w, h]) = size
+                && (w == 0 || h == 0 || w > largest || h > largest)
+            {
+                return Err(fail(format!("size {w}×{h}: each side 1 to {largest}")));
+            }
+            if !format.filterable() && t.filter.as_deref() != Some("nearest") {
+                return Err(fail("32-bit floats take filter = \"nearest\"".into()));
             }
             let linear = match t.filter.as_deref() {
                 None | Some("linear") => true,
@@ -1185,6 +1707,9 @@ impl Manifest {
                 file: t.file,
                 linear,
                 repeat,
+                depth,
+                format,
+                size,
             });
         }
         // The entity stage reads the coloured lights and the shadow map as the material's does.
@@ -1244,6 +1769,61 @@ impl Manifest {
         {
             return Err(err("a [[lights]] entry needs blocks".into()));
         }
+        if !raw.entity_materials.is_empty() && raw.entity.is_none() {
+            return Err(err(
+                "no stage reads the entity materials: give it an [entity]".into(),
+            ));
+        }
+        if raw.entity_materials.len() > MAX_ENTITY_MATERIALS {
+            return Err(err(format!(
+                "{} [[entity_materials]]; a pack may declare {MAX_ENTITY_MATERIALS}",
+                raw.entity_materials.len()
+            )));
+        }
+        for m in &raw.entity_materials {
+            if !(1..=MAX_ENTITY_MATERIAL_ID).contains(&m.id) {
+                return Err(err(format!(
+                    "[[entity_materials]] id {} is not in 1..={MAX_ENTITY_MATERIAL_ID}",
+                    m.id
+                )));
+            }
+            let mut patterns = m.entities.iter().chain(&m.block_entities).chain(&m.items);
+            if patterns.clone().next().is_none() || patterns.any(String::is_empty) {
+                return Err(err(
+                    "an [[entity_materials]] entry needs entities, block_entities or items".into(),
+                ));
+            }
+        }
+        if raw.dimensions.len() > MAX_DIMENSIONS {
+            return Err(err(format!(
+                "{} [[dimensions]]; a pack may declare {MAX_DIMENSIONS}",
+                raw.dimensions.len()
+            )));
+        }
+        for d in &raw.dimensions {
+            if d.key == 0 {
+                return Err(err(
+                    "a [[dimensions]] key is 1 or more: 0 is no entry's".into()
+                ));
+            }
+            if d.dimensions.is_empty() || d.dimensions.iter().any(String::is_empty) {
+                return Err(err("a [[dimensions]] entry needs dimensions".into()));
+            }
+        }
+        if raw.biomes.len() > MAX_BIOMES {
+            return Err(err(format!(
+                "{} [[biomes]]; a pack may declare {MAX_BIOMES}",
+                raw.biomes.len()
+            )));
+        }
+        for b in &raw.biomes {
+            if b.key == 0 {
+                return Err(err("a [[biomes]] key is 1 or more: 0 is no entry's".into()));
+            }
+            if b.biomes.is_empty() || b.biomes.iter().any(String::is_empty) {
+                return Err(err("a [[biomes]] entry needs biomes".into()));
+            }
+        }
         let gpu_ms = match raw.budget.gpu_ms {
             Some(ms) if !(ms > 0.0 && ms <= f64::from(MAX_GPU_MS)) => {
                 return Err(err(format!(
@@ -1270,6 +1850,30 @@ impl Manifest {
         if let Some(s) = &raw.shadow {
             if unlit && raw.post.is_empty() {
                 return Err(err("[shadow] needs [material], [entity] or [[post]]".into()));
+            }
+            if s.stage && raw.material.is_none() {
+                return Err(err(
+                    "[shadow] stage needs [material], whose files define `shadow`".into(),
+                ));
+            }
+            if !s.data.is_empty() && !s.stage {
+                return Err(err(
+                    "[shadow] data needs stage = true: `shadow` writes it".into()
+                ));
+            }
+            if let Some(id) = &s.stage_option {
+                if !s.stage {
+                    return Err(err("[shadow] stage_option needs stage = true".into()));
+                }
+                if !options.iter().any(|o| o.id == *id) {
+                    return Err(err(format!("shadow.stage_option: `{id}` is no option")));
+                }
+            }
+            if s.data.len() > MAX_SHADOW_DATA {
+                return Err(err(format!(
+                    "[shadow] data has {} targets; a pack may have {MAX_SHADOW_DATA}",
+                    s.data.len()
+                )));
             }
             if !SHADOW_RESOLUTIONS.contains(&s.resolution) {
                 return Err(err(format!(
@@ -1307,6 +1911,40 @@ impl Manifest {
                 )));
             }
         }
+        if let Some(sky) = &raw.sky {
+            let tilt = |v: f64| SUN_PATH_ROTATIONS.contains(&(v as f32));
+            if let Some(id) = &sky.sun_path_rotation_option
+                && !numbers_in(&options, id, tilt)
+            {
+                return Err(err(format!(
+                    "sky.sun_path_rotation_option: `{id}` is no int or choice of tilts in {}..={}",
+                    SUN_PATH_ROTATIONS.start(),
+                    SUN_PATH_ROTATIONS.end()
+                )));
+            }
+            if let Some(days) = sky.moon_period
+                && !MOON_PERIODS.contains(&days)
+            {
+                return Err(err(format!(
+                    "[sky] moon_period {days} is not in {MOON_PERIODS:?}"
+                )));
+            }
+            if let Some(id) = &sky.moon_period_option {
+                if sky.moon_period.is_none() {
+                    return Err(err("[sky] moon_period_option needs moon_period".into()));
+                }
+                if !options.iter().any(|o| o.id == *id) {
+                    return Err(err(format!("sky.moon_period_option: `{id}` is no option")));
+                }
+            }
+        }
+        let others = (raw.material.iter())
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.sky);
+        check_when(others, &raw.post, &kept, &options).map_err(err)?;
         let displacement = match raw.displacement {
             Some(_) if raw.material.is_none() => {
                 return Err(err("[displacement] needs [material]".into()));
@@ -1385,15 +2023,22 @@ impl Manifest {
             material_coverage,
             entity_coverage,
             entity_surface,
+            surface_material,
+            surface_albedo,
+            dynamic_lights,
             fog,
             jitter,
             options,
             pages,
+            profiles,
             tags: raw.tags,
             materials: raw.materials,
             textures,
             lights: raw.lights,
             particle_lights: raw.particle_lights,
+            dimensions: raw.dimensions,
+            biomes: raw.biomes,
+            entity_materials: raw.entity_materials,
             budget: Budget { gpu_ms },
             reflection: raw.reflection,
             shadow: raw.shadow,
@@ -1449,14 +2094,32 @@ impl Manifest {
             .collect()
     }
 
-    /// The `blocks` lists in `block.properties`' form, for matching them against block states.
-    /// Empty without any.
+    /// The `blocks` lists in `block.properties`' form, for matching them against block states,
+    /// a block tag (`#logs`) as `%logs`. Empty without any.
     pub fn material_blocks(&self) -> String {
+        let word = |b: &String| {
+            b.strip_prefix('#')
+                .map_or_else(|| b.clone(), |t| format!("%{t}"))
+        };
         self.materials
             .iter()
             .filter(|m| !m.blocks.is_empty())
-            .map(|m| format!("block.{}={}\n", m.id, m.blocks.join(" ")))
+            .map(|m| {
+                format!(
+                    "block.{}={}\n",
+                    m.id,
+                    m.blocks.iter().map(word).collect::<Vec<_>>().join(" ")
+                )
+            })
             .collect()
+    }
+
+    /// Whether a `[[materials]] blocks` list names a block tag, which the world's tags resolve.
+    pub fn material_block_tags(&self) -> bool {
+        self.materials
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| b.starts_with('#'))
     }
 
     /// Which of `layers` sprite layers draw in the translucent pass, by `materials` as
@@ -1477,6 +2140,12 @@ impl Manifest {
     /// matching pattern.
     pub fn light_of(&self, name: &str) -> Option<[f32; 3]> {
         light_color(&self.lights, name)
+    }
+
+    /// How many of the `[[post]]` passes are deferred: the first ones, all raster passes, which
+    /// run before translucent terrain.
+    pub fn deferred_passes(&self) -> usize {
+        self.post.iter().take_while(|p| p.deferred).count()
     }
 
     /// The pack targets its post passes write (`[[post]] output`), in the order first
@@ -1572,8 +2241,12 @@ fn default_columns() -> u8 {
 
 /// `[[pages]]` checked against the options: known ids, each page's own id once, links to
 /// other pages only, and every page and option reached from the first page.
-fn check_pages(raw: Vec<RawPage>, options: &[PackOption]) -> Result<Vec<OptionPage>, String> {
-    let pages = read_pages(&raw, options)?;
+fn check_pages(
+    raw: Vec<RawPage>,
+    options: &[PackOption],
+    profiles: bool,
+) -> Result<Vec<OptionPage>, String> {
+    let pages = read_pages(&raw, options, profiles)?;
     if pages.is_empty() {
         return Ok(pages);
     }
@@ -1610,7 +2283,11 @@ fn check_pages(raw: Vec<RawPage>, options: &[PackOption]) -> Result<Vec<OptionPa
     Ok(pages)
 }
 
-fn read_pages(raw: &[RawPage], options: &[PackOption]) -> Result<Vec<OptionPage>, String> {
+fn read_pages(
+    raw: &[RawPage],
+    options: &[PackOption],
+    profiles: bool,
+) -> Result<Vec<OptionPage>, String> {
     if raw.len() > MAX_PAGES {
         return Err(format!(
             "{} pages; a pack may declare {MAX_PAGES}",
@@ -1648,6 +2325,11 @@ fn read_pages(raw: &[RawPage], options: &[PackOption]) -> Result<Vec<OptionPage>
             for item in &page.items {
                 let item = if item.is_empty() {
                     PageItem::Empty
+                } else if item == "profile" {
+                    if !profiles {
+                        return Err(fail("\"profile\" needs [[profiles]]".into()));
+                    }
+                    PageItem::Profile
                 } else if let Some(link) = item.strip_prefix("page:") {
                     match raw.iter().position(|p| p.id == link) {
                         Some(i) if i == at => return Err(fail("links to itself".into())),
@@ -1688,6 +2370,12 @@ struct RawTexture {
     filter: Option<String>,
     #[serde(default)]
     wrap: Option<String>,
+    #[serde(default)]
+    depth: Option<u32>,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    size: Option<[u32; 2]>,
 }
 
 impl RawOption {

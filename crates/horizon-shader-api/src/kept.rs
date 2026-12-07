@@ -4,7 +4,7 @@ use crate::manifest::{POST_SCALES, Stage};
 use serde::Deserialize;
 
 /// `[[resource]]` entries a pack may declare.
-pub const MAX_RESOURCES: usize = 8;
+pub const MAX_RESOURCES: usize = 16;
 /// `[[before_world]]` entries a pack may declare.
 pub const MAX_BEFORE_WORLD: usize = 4;
 /// `[[post]]` entries with `compute = true` a pack may declare.
@@ -176,6 +176,9 @@ pub struct Resource {
     pub name: String,
     pub shape: Shape,
     pub keep: Keep,
+    /// An option the resource is made while it is on, if any: while it is off a texture is
+    /// made 1×1 (zeros), for the passes that still bind it.
+    pub when: Option<String>,
 }
 
 impl Resource {
@@ -245,6 +248,7 @@ pub(crate) struct RawResource {
     size: Option<[u32; 2]>,
     scale: Option<f32>,
     keep: String,
+    when: Option<String>,
 }
 
 fn keep(value: &str) -> Result<Keep, String> {
@@ -335,6 +339,7 @@ fn resource(
         name: r.name,
         shape,
         keep,
+        when: r.when,
     })
 }
 

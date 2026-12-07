@@ -132,7 +132,7 @@ by Horizon: a pack changes how things look, not how they are drawn.
 | --- | --- | --- |
 | `[sky]` | `fn sky(input: SkyInput) -> vec4<f32>` | the sky's colour along each view ray, opaque (alpha is ignored), drawn where vanilla draws its sky dome (the Overworld's sky; not the Nether's or the End's); the sun, moon, stars and clouds are drawn over it |
 | `[material]` | `fn material(input: MaterialInput) -> Surface` | the lit colour of each point of a block's surface, before the alpha test and fog: every terrain section and distant tile, solid, cutout and translucent (not entities, block entities or particles) |
-| `[entity]` | `fn entity(input: EntityInput) -> Surface` | the lit colour of each point of an entity or a block entity (mobs, players, armour, chests, banners), before the alpha test, the enchantment glint and fog; `input.kind` says which. Items and particles keep Horizon's lighting for now |
+| `[entity]` | `fn entity(input: EntityInput) -> Surface` | the lit colour of each point of an entity, a block entity, an item, a particle or the first-person hand (mobs, players, armour, chests, banners), before the alpha test, the enchantment glint and fog; `input.kind` says which. Additive glows (resource packs' Polytone particles, the dragon's eyes and death rays) keep Horizon's lighting for now |
 | `[weather]` | `fn weather(input: WeatherInput) -> vec4<f32>` | the colour of each point of a rain or snow streak, blended over the world with its alpha; Horizon's light and fog aren't applied, so the pack applies its own |
 | `[[post]]` | `fn post(input: PostInput) -> vec4<f32>` | a full-screen pass over the world's picture (up to 12, in order), under the hand and HUD; its alpha is ignored, but for a pass with an `output`, whose target keeps it |
 | `[tonemap]` | `fn tonemap(input: TonemapInput) -> vec3<f32>` | the post chain's picture for the display, from 0 to `frame.headroom`; without it Horizon's curve runs |
@@ -187,8 +187,11 @@ solid_materials = [10]   # these cast whole shadows: their cutouts are ignored i
 ## Textures
 
 Each `[[textures]]` entry is a PNG in the pack that every stage reads under the name of its `id`, with a sampler named
-`<id>_sampler`. Eight at most, without mipmaps; `filter` is `linear` (the default) or `nearest`, `wrap` is `repeat` (the
-default) or `clamp`:
+`<id>_sampler`. Eight at most, without mipmaps, up to 4096 texels a side; `filter` is `linear` (the default) or
+`nearest`, `wrap` is `repeat` (the default) or `clamp`. `depth` (2 to 256) makes it a `texture_3d<f32>`, its slices
+stacked top to bottom in the PNG, at most 256 a side. A raw `.bin` file takes `format` (`r8`, `rg8`, `rgba8`, `r16f`,
+`rg16f`, `rgba16f`, `r32f`, `rg32f`, `rgba32f`) and `size = [width, height]`; the 32-bit float formats need
+`filter = "nearest"`:
 
 ```toml
 [[textures]]
@@ -562,6 +565,18 @@ items = ["shadow_softness", "block_light"]
 
 Every page has to be reached from the first and every option has to be on a page, or the check refuses the pack.
 
+`[[profiles]]` (16 at most) are presets: the Profile button sets the options of the next one, and shows which one the
+options match (Custom when none). A page places the button with the item `"profile"`; without `[[pages]]` it comes
+first. Each profile sets only the options in its `values`, a choice by its value's name:
+
+```toml
+[[profiles]]
+id = "low"
+name = "Low"
+description = "For slower GPUs."
+values = { shadow_softness = 0.5, block_light = false }
+```
+
 Each `[[options]]` entry is a WGSL `override` of the same name, set when the game builds the pipeline: no text
 substitution, no recompiling a different program per value.
 
@@ -620,5 +635,6 @@ with `gpu`, the whole frame's percentiles (`gpu_ms`, every frame, with `bench 5 
 
 ## Next
 
-An overlay showing what each pass draws (F3 already shows what each costs), and items, particles and the
-first-person hand through a pack (the entity stage lights entities and block entities so far).
+An overlay showing what each pass draws (F3 already shows what each costs), and additive glows through a pack
+(resource packs' Polytone particles, the dragon's eyes and death rays). Improved transparency never runs while a
+native pack is on.

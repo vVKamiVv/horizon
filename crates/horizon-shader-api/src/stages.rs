@@ -3,8 +3,8 @@
 //! pack's files to build a stage: the prelude before (the inputs and the
 //! resources), the entry points after.
 use crate::inputs::{
-    COMPUTE_INPUT, DISPLACEMENT_INPUT, ENTITY_INPUT, Frame, MATERIAL_INPUT, POST_INPUT, SKY_INPUT,
-    SURFACE, Struct, TONEMAP_INPUT, VERTEX_INPUT, WEATHER_INPUT, ray_hit,
+    COMPUTE_INPUT, DISPLACEMENT_INPUT, ENTITY_INPUT, Frame, MATERIAL_INPUT, POST_INPUT,
+    SHADOW_INPUT, SKY_INPUT, SURFACE, Struct, TONEMAP_INPUT, VERTEX_INPUT, WEATHER_INPUT, ray_hit,
 };
 use crate::package::Pack;
 
@@ -262,7 +262,7 @@ const MATERIAL_RESOURCES: [Resource; 11] = [
         binding: 1,
         name: "reflection",
         ty: "var reflection: texture_2d<f32>",
-        doc: "The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution, mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank.",
+        doc: "The water mirror: the world as a camera mirrored about the horizontal water plane around the camera (`frame.water_plane`) sees it, at half resolution, mapped like the world's picture, so water samples it at `input.screen`. Solid terrain, cut away below the plane, alpha 1, over the vanilla sky gradient: not the pack's `sky` stage, nor the sun, moon and stars. A pack with a `[sky]` stage gets no sky there: alpha 0 where no terrain shows, for it to put its own sky in. Drawn only for a pack whose material reads it, while `frame.has_reflection` is 1; else a 1×1 blank.",
     },
     Resource {
         binding: 2,
@@ -344,12 +344,15 @@ fn block_light_color(position: vec3<f32>) -> vec4<f32> {
     };
 }
 
-/// `set_surface` and the value it leaves, for the material prelude and, under `[entity] surface`,
-/// the entity prelude: the post stage's `surface_at` decodes it (`POST_SURFACE`).
+/// `set_surface` and the bits it leaves, for the material prelude and, under `[entity] surface`,
+/// the entity prelude: the post stage's `surface_at` decodes them (`POST_SURFACE`). x the normal
+/// (two snorm16), y smoothness, reflectance, porosity and emission (unorm8 each, in that order),
+/// z `data` (a bfloat16: its top 16 bits, rounded) below the `id`, w 1 once `set_surface` ran
+/// (the entries put the depth there). `SURFACE_MATERIAL` writes the rest of y and z.
 macro_rules! set_surface {
     () => {
         "\
-var<private> horizon_surface: vec4<f32>;
+var<private> horizon_surface: vec4<u32>;
 fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32) {
     // Octahedral, y up: the upper half folds onto xz, the lower half unfolds around it.
     let n = normal / (abs(normal.x) + abs(normal.y) + abs(normal.z));
@@ -357,19 +360,118 @@ fn set_surface(normal: vec3<f32>, smoothness: f32, data: f32) {
     if n.y < 0.0 {
         e = (1.0 - abs(n.zx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xz >= vec2<f32>(0.0));
     }
-    horizon_surface = vec4<f32>(bitcast<f32>(pack2x16snorm(e)), smoothness, data, 1.0);
+    horizon_surface.x = pack2x16snorm(e);
+    horizon_surface.y = (horizon_surface.y & 0xffffff00u) | (pack4x8unorm(vec4<f32>(smoothness)) & 0xffu);
+    horizon_surface.z = (horizon_surface.z & 0xffff0000u) | ((bitcast<u32>(data) + 0x8000u) >> 16u);
+    horizon_surface.w = 1u;
 }
 "
     };
 }
 
+/// Where `[frame] dynamic_lights` binds `dynamic_light_volume`, in the material and entity
+/// stages' group.
+pub const DYNAMIC_LIGHT_BINDING: u32 = 14;
+
+/// `[frame] dynamic_lights`' texture and `dynamic_light`, for the material and entity preludes:
+/// the argument is the sampler the stage has at binding 2. The grid is centred on the camera's
+/// block, so its corner is `-frame.camera_fraction - 32` (the key brings the world's fields).
+macro_rules! dynamic_light {
+    ($sampler:literal) => {
+        concat!(
+            "@group(3) @binding(14) var dynamic_light_volume: texture_3d<f32>;
+// The light that held and dropped light-giving items and burning entities near the camera give
+// the camera-relative `position` on a surface facing `normal`, spread as block light is, so walls
+// stop it (where two reach, the brighter by the inverse square of the blocks each came, its level
+// at the source over 1 + half their square): a its level there, 0..1 (level / 15); rgb its
+// `[[lights]]` colour as written, scaled to
+// a brightest channel of its level at the source over 15 (0 for a source the pack gives no
+// colour), so the blocks it came round are `(max(rgb) - a) * 15`. A block no light reaches next to
+// one that is lit has that light's colour at a 0, so the light fades to nothing against it.
+// Read half a block out along `normal`, from the block in front of the face; 0 more than 32
+// blocks from the camera's block.
+fn dynamic_light(position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let size = vec3<f32>(textureDimensions(dynamic_light_volume));
+    let uvw = (position + normal * 0.5 + frame.camera_fraction + size * 0.5) / size;
+    if any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0)) {
+        return vec4<f32>(0.0);
+    }
+    let c = textureSampleLevel(dynamic_light_volume, ",
+            $sampler,
+            ", uvw, 0.0);
+    return c;
+}
+"
+        )
+    };
+}
+
+/// `[material] surface_material = true`'s `set_surface_material`, beside `set_surface!`'s, whose
+/// bits it keeps.
+const SURFACE_MATERIAL: &str = "\
+// The rest of what the post stage's `surface_at` reads for this point: LabPBR's specular green
+// (`reflectance`: F0, or a metal), blue (`porosity`, or subsurface) and alpha (`emission`), 0..1
+// to 8 bits each, and 16 bits of the pack's own (`id`, say the block's material). 0 for all
+// where it isn't called.
+fn set_surface_material(reflectance: f32, porosity: f32, emission: f32, id: u32) {
+    let bytes = pack4x8unorm(vec4<f32>(0.0, reflectance, porosity, emission));
+    horizon_surface.y = (horizon_surface.y & 0xffu) | (bytes & 0xffffff00u);
+    horizon_surface.z = (horizon_surface.z & 0xffffu) | (id << 16u);
+}
+";
+
 /// The entity prelude's `set_surface`, under `[entity] surface = true`.
+/// Where the entity stage's `entity_normal_map` and `entity_specular_map` read the shared atlas's
+/// LabPBR maps, in its group, for a pack whose files name one of them (`names_entity_maps`).
+pub const ENTITY_NORMALS_BINDING: u32 = 64;
+pub const ENTITY_SPECULAR_BINDING: u32 = 65;
+
+/// The entity stage's LabPBR maps: the resource packs' `_n` and `_s` beside an entity's, item's or
+/// block's texture, as paged maps of the shared atlas (the renderer's `paged_maps.rs`, whose
+/// layout this reads: a header texel with the atlas's size, one with the value where no texture
+/// has a map, a table of the atlas's 16x16 pages, then the pages that hold a map).
+pub const ENTITY_MAPS: &str = "\
+@group(3) @binding(64) var horizon_entity_normals: texture_2d<f32>;
+@group(3) @binding(65) var horizon_entity_specular: texture_2d<f32>;
+fn horizon_entity_paged(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let w = i32(textureDimensions(t).x);
+    if w < 16 {
+        return textureLoad(t, vec2(0i), 0);
+    }
+    let h = vec4<i32>(round(textureLoad(t, vec2(0i), 0) * 255.0));
+    let size = max(vec2<i32>(h.x | (h.y << 8u), h.z | (h.w << 8u)), vec2(1i));
+    let texel = clamp(vec2<i32>(floor(uv * vec2<f32>(size))), vec2(0i), size - 1);
+    let pages = (size + 15) >> vec2(4u);
+    let entry = 2 + (texel.y >> 4u) * pages.x + (texel.x >> 4u);
+    let e = vec4<i32>(round(textureLoad(t, vec2(entry % w, entry / w), 0) * 255.0));
+    let k = e.x | (e.y << 8u) | (e.z << 16u);
+    if k == 0 {
+        return textureLoad(t, vec2(1i, 0i), 0);
+    }
+    let rows = ((2 + pages.x * pages.y + w - 1) / w + 15) & ~15;
+    let per_row = w >> 4u;
+    let page = vec2((k - 1) % per_row, (k - 1) / per_row) * 16 + vec2(0, rows);
+    return textureLoad(t, page + (texel & vec2(15)), 0);
+}
+// The resource packs' LabPBR normal map at `uv` (EntityInput.uv), one texel, nearest: rg the
+// normal's x and y in the texture's space (x along u, y down the texture; 0..1 for -1..1), b
+// ambient occlusion, a height. (0.5, 0.5, 1, 1) where the texture has none.
+fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {
+    return horizon_entity_paged(horizon_entity_normals, uv);
+}
+// The LabPBR specular map at `uv` (r perceptual smoothness, g F0 or a metal's id, b porosity or
+// subsurface scattering, a emission, 1 none). (0, 0, 0, 0) where the texture has none.
+fn entity_specular_map(uv: vec2<f32>) -> vec4<f32> {
+    return horizon_entity_paged(horizon_entity_specular, uv);
+}
+";
+
 const ENTITY_SURFACE: &str = concat!(
     "\
 // What the post stage's `surface_at` reads for this point of an entity: its `normal` (a unit
-// vector in world axes), `smoothness` (0..1, say for reflections) and `data`, a value of the
-// pack's own passed through. Unset, the point keeps the normal its triangle faces and 0 for
-// both; translucent entities store their frontmost point.
+// vector in world axes), `smoothness` (0..1, say for reflections, to 8 bits) and `data`, a value
+// of the pack's own passed through (to 8 significant bits). Unset, the point keeps the normal
+// its triangle faces and 0 for both; translucent entities store their frontmost point.
 ",
     set_surface!()
 );
@@ -395,9 +497,9 @@ const MATERIAL_HELPERS: &str = concat!(
     block_light_color!("reflection_sampler"),
     "\
 // What the post stage's `surface_at` reads for this point of solid terrain: its `normal` (a
-// unit vector in world axes), `smoothness` (0..1, say for reflections) and `data`, a value of
-// the pack's own passed through. Unset, the point keeps the face's own normal and 0 for both;
-// translucent terrain stores none.
+// unit vector in world axes), `smoothness` (0..1, say for reflections, to 8 bits) and `data`, a
+// value of the pack's own passed through (to 8 significant bits). Unset, the point keeps the
+// face's own normal and 0 for both; translucent terrain stores none.
 ",
     set_surface!(),
     "\
@@ -488,6 +590,46 @@ fn horizon_material_tangent(position: vec3<f32>, uv: vec2<f32>, normal: vec3<f32
 "
 );
 
+/// `[material] surface_albedo = true`'s `set_surface_albedo`: the second surface target's value
+/// (`ALBEDO_FORMAT`'s two words), x the albedo and ambient occlusion, y block and sky light and,
+/// in its top byte, 255 once set.
+const SURFACE_ALBEDO: &str = "var<private> horizon_surface_albedo: vec2<u32>;
+// What the post stage's `albedo_at` reads for this point of solid terrain: its colour before
+// light (`albedo`, as `MaterialInput.albedo` times its tint, say), its block and sky `light`
+// (0..1, as `MaterialInput.light`) and its ambient occlusion (`ao`, 0..1), 8 bits each. Absent
+// where it isn't called.
+fn set_surface_albedo(albedo: vec3<f32>, light: vec2<f32>, ao: f32) {
+    horizon_surface_albedo = vec2<u32>(pack4x8unorm(vec4<f32>(albedo, ao)),
+        pack4x8unorm(vec4<f32>(light, 0.0, 1.0)));
+}
+";
+
+/// The binding of `scene_albedo` in the post group, under `[material] surface_albedo`.
+pub const POST_ALBEDO_BINDING: u32 = 12;
+
+/// The post prelude's `scene_albedo` and `albedo_at`, under `[material] surface_albedo`.
+const POST_ALBEDO: &str = "@group(3) @binding(12) var scene_albedo: texture_2d<u32>;
+// What the material stage's `set_surface_albedo` stored where `surface_at` has its point.
+struct AlbedoData {
+    // False where `surface_at`'s point is absent, or the material didn't call it there.
+    present: bool,
+    albedo: vec3<f32>,
+    // Block and sky light, 0..1.
+    light: vec2<f32>,
+    ao: f32,
+}
+fn albedo_at(texel: vec2<i32>) -> AlbedoData {
+    let size = vec2<i32>(textureDimensions(scene_albedo));
+    let a = textureLoad(scene_albedo, clamp(texel, vec2<i32>(0), size - 1), 0).xy;
+    let x = unpack4x8unorm(a.x);
+    let y = unpack4x8unorm(a.y);
+    if y.w < 0.5 || !surface_at(texel).present {
+        return AlbedoData(false, vec3<f32>(0.0), vec2<f32>(0.0), 0.0);
+    }
+    return AlbedoData(true, x.rgb, y.xy, x.w);
+}
+";
+
 /// The post prelude's `surface_at`, for the post helpers' end.
 const POST_SURFACE: &str = "\
 // The solid terrain's surface at a pixel, as the material stage's `set_surface` left it.
@@ -497,26 +639,37 @@ struct SurfaceData {
     // A unit vector in world axes.
     normal: vec3<f32>,
     smoothness: f32,
-    // The pack's own value, passed through.
+    // The pack's own value, passed through (to 8 significant bits).
     data: f32,
+    // `set_surface_material`'s, 0 where it isn't called: LabPBR's specular green (F0, or a
+    // metal), blue (porosity, or subsurface) and alpha (emission), 0..1 to 8 bits each.
+    reflectance: f32,
+    porosity: f32,
+    emission: f32,
+    // 16 bits of the pack's own, say a material id.
+    id: u32,
 }
 fn surface_at(texel: vec2<i32>) -> SurfaceData {
     let size = vec2<i32>(textureDimensions(scene_surface));
     let t = clamp(texel, vec2<i32>(0), size - 1);
-    let s = bitcast<vec4<f32>>(textureLoad(scene_surface, t, 0));
+    let s = textureLoad(scene_surface, t, 0);
     let depth_size = vec2<i32>(textureDimensions(scene_depth));
     let depth = textureLoad(scene_depth, clamp(texel, vec2<i32>(0), depth_size - 1), 0);
     // The terrain's own depth is stored with it: anything drawn nearer since hides it. The
     // tolerance holds the entity pipeline's depth bias (128 steps of a 24-bit mantissa, up to
     // 2^-16 of the depth), which the depth buffer keeps and the stored depth may not.
-    let present = s.w > 0.0 && abs(s.w - depth) <= s.w * 2e-5;
-    let e = unpack2x16snorm(bitcast<u32>(s.x));
+    let stored = bitcast<f32>(s.w);
+    let present = stored > 0.0 && abs(stored - depth) <= stored * 2e-5;
+    if !present {
+        return SurfaceData(false, vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0, 0.0, 0u);
+    }
+    let e = unpack2x16snorm(s.x);
     var n = vec3<f32>(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
     if n.y < 0.0 {
         n = vec3<f32>((1.0 - abs(n.z)) * sign(n.x), n.y, (1.0 - abs(n.x)) * sign(n.z));
     }
-    return SurfaceData(present, select(vec3<f32>(0.0), normalize(n), present),
-        select(0.0, s.y, present), select(0.0, s.z, present));
+    let m = unpack4x8unorm(s.y);
+    return SurfaceData(true, normalize(n), m.x, bitcast<f32>(s.z << 16u), m.y, m.z, m.w, s.z >> 16u);
 }
 ";
 
@@ -706,10 +859,16 @@ fn horizon_block_pbr_present() -> bool {
     return textureDimensions(horizon_pbr_normals).x > 1u;
 }
 fn horizon_block_pbr_size() -> vec2<f32> {
-    return vec2<f32>(textureDimensions(horizon_pbr_normals).xy);
+    return vec2<f32>(f32(textureDimensions(horizon_pbr_normals).x));
 }
 fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32> {
-    if !horizon_block_pbr_present() || layer >= textureNumLayers(horizon_pbr_normals) {
+    // Past the device's layers per array the arrays stand one under the other, a sprite's
+    // height each (gfx.rs `native_pbr_maps`): layer l is array l / layers' row.
+    let dims = textureDimensions(horizon_pbr_normals);
+    let per = textureNumLayers(horizon_pbr_normals);
+    let stack = max(dims.y / max(dims.x, 1u), 1u);
+    let array = layer / per;
+    if !horizon_block_pbr_present() || array >= stack {
         return select(vec4<f32>(0.5, 0.5, 1.0, 1.0), vec4<f32>(0.0), map == 1u);
     }
     let s = ",
@@ -721,10 +880,19 @@ fn horizon_block_pbr(uv: vec2<f32>, layer: u32, lod: f32, map: u32) -> vec4<f32>
             ").x)
         / f32(textureDimensions(horizon_pbr_normals).x);
     let l = max(lod - log2(scale), 0.0);
-    if map == 0u {
-        return textureSampleLevel(horizon_pbr_normals, s, uv, i32(layer), l);
+    var at = uv;
+    if stack > 1u {
+        // Within the sprite's row, half a texel of the level read from its edges, so the
+        // filter never reaches the row next to it.
+        let v = select(at.y - floor(at.y), at.y, at.y >= 0.0 && at.y <= 1.0);
+        let h = 0.5 / max(f32(dims.x) * exp2(-ceil(l)), 1.0);
+        at.y = (f32(array) + clamp(v, h, 1.0 - h)) / f32(stack);
     }
-    return textureSampleLevel(horizon_pbr_specular, s, uv, i32(layer), l);
+    let i = i32(layer % per);
+    if map == 0u {
+        return textureSampleLevel(horizon_pbr_normals, s, at, i, l);
+    }
+    return textureSampleLevel(horizon_pbr_specular, s, at, i, l);
 }
 "
         )
@@ -1519,6 +1687,47 @@ const VERTEX_ENTRIES: &str = "\
 /// under `[displacement]`.
 pub const DISPLACEMENT_SIGNATURE: &str = "fn displacement(input: DisplacementInput) -> f32";
 
+/// `fn shadow(input: ShadowInput) -> vec4<f32>`, the material stage's function under
+/// `[shadow] stage = true`.
+pub const SHADOW_SIGNATURE: &str = "fn shadow(input: ShadowInput) -> vec4<f32>";
+
+/// Where `shadow_data0` binds in group 3, `shadow_data1` after it (`[shadow] data`), in the
+/// material, entity, post and compute stages.
+pub const SHADOW_DATA_BINDING: u32 = 88;
+
+/// `[shadow] stage`'s names in the material stage's prelude: its input and the second target's
+/// setter. The shadow pass reads `horizon_shadow_data1` after calling `shadow`.
+pub fn shadow_stage_prelude() -> String {
+    SHADOW_INPUT.wgsl()
+        + "var<private> horizon_shadow_data1: vec4<f32>;\n\
+           // What `shadow_data1` holds at this texel of the shadow map (0 unless set).\n\
+           fn set_shadow_data1(value: vec4<f32>) {\n    horizon_shadow_data1 = value;\n}\n"
+}
+
+/// An entry point calling the material stage's `shadow` under `[shadow] stage = true`: the
+/// renderer calls it from its own shadow pass in the same way.
+const SHADOW_ENTRIES: &str = "@fragment fn horizon_fs_shadow(
+    @location(0) position: vec3<f32>, @location(1) color: vec4<f32>,
+    @location(2) light: vec2<f32>, @location(3) @interpolate(flat) material: u32,
+) -> @location(0) vec4<f32> {
+    let normal = normalize(cross(dpdx(position), dpdy(position)));
+    return shadow(ShadowInput(position, normal, color, light, material, 0u)) + horizon_shadow_data1 * 0.0;
+}
+";
+
+/// `[shadow] data`'s targets, for the stages that read them: `shadow_data0` and `shadow_data1`.
+pub fn shadow_data_declarations(m: &crate::Manifest) -> String {
+    let data = m.shadow.as_ref().map_or(0, |s| s.data.len()) as u32;
+    (0..data)
+        .map(|i| {
+            format!(
+                "@group({GROUP}) @binding({}) var shadow_data{i}: texture_2d<f32>;\n",
+                SHADOW_DATA_BINDING + i
+            )
+        })
+        .collect()
+}
+
 /// An entry point calling the material stage's `displacement`, after its entries under
 /// `[displacement]`: the renderer calls it from its own terrain vertex shader in the same way.
 const DISPLACEMENT_ENTRIES: &str = "@vertex fn horizon_vs_displacement(
@@ -1590,6 +1799,19 @@ const POST_ENTRIES_OUTPUT: &str = concat!(
 "
 );
 
+/// The last deferred pass's entry points (`[[post]] deferred`), which draw the world's picture
+/// before translucent terrain: its colour encoded as the frame holds it, by the renderer's
+/// `horizon_line_out`, which goes before them; alpha 1.
+pub const POST_ENTRIES_WORLD: &str = concat!(
+    post_vertex!(),
+    "@fragment fn horizon_fs_post(in: HorizonPostOut) -> @location(0) vec4<f32> {
+    let color = textureSampleLevel(previous, linear_sampler, in.uv, 0.0);
+    let c = post(PostInput(in.uv, in.position.xy, color, depth_at(in.uv))).rgb;
+    return vec4<f32>(horizon_line_out(horizon_sanitize(c)), 1.0);
+}
+"
+);
+
 /// The tonemap stage's entry points: a full-screen triangle at the window's size, and a fragment
 /// that holds the result to what the display pass takes.
 const TONEMAP_ENTRIES: &str = "\
@@ -1633,7 +1855,7 @@ struct HorizonEntityIn {
     let input = EntityInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint),
         horizon_decode_rgba(in.overlay), horizon_decode(in.lightmap), horizon_decode(vec3<f32>(in.shade)).x,
         in.world, in.full_light != 0u, horizon_entity_normal(in.world), in.kind, vec3<f32>(0.0),
-        in.translucent != 0u, in.light, in.uv, in.position.xy / frame.resolution@light_source@);
+        in.translucent != 0u, in.light, in.uv, in.position.xy / frame.resolution@entity_material@@light_source@);
     return horizon_encode_rgba(entity(input).color);
 }
 ";
@@ -1742,7 +1964,7 @@ impl StageKind {
         );
         self.prelude_rays(
             tracing, rays, false, false, false, false, false, false, false, false, false, false,
-            false, false,
+            false, false, false, false,
         )
     }
 
@@ -1755,9 +1977,11 @@ impl StageKind {
     /// name it. `lit`: `LIT_TINT` in `MaterialInput`, for a pack whose files name it.
     /// `moon_phase`: the frame's `moon_phase`, for a pack whose files name it.
     /// `light_source`: the input's `inputs::light_source` fields, for a pack whose files name
-    /// one of them (`names_light_source`). `full_lightmap`: the frame's `full_lightmap`, for a
+    /// one of them (`names_light_source`). `entity_material`: `EntityInput.entity_material`, for
+    /// a pack whose files name it (`names_entity_material`). `full_lightmap`: the frame's `full_lightmap`, for a
     /// pack whose files name it. `jitter`: the frame's `jitter` and `previous_jitter`, for a pack
-    /// whose files name one of them (`names_jitter`).
+    /// whose files name one of them (`names_jitter`). `world`: the frame's `Frame::WORLD_FIELDS`,
+    /// for a pack whose files name one of them (`names_world`).
     /// `looks`: a terrain hit reads its quad's look (`RAY_LOOKS`), for a stage that
     /// reads one (`check::RAY_LOOK_FIELDS`). With `lights` (the pack's files name the light
     /// functions, `names_lights`) the light sources are there. With `step` (the pack has
@@ -1774,8 +1998,10 @@ impl StageKind {
         shaded: bool,
         moon_phase: bool,
         light_source: bool,
+        entity_material: bool,
         full_lightmap: bool,
         jitter: bool,
+        world: bool,
         lit: bool,
         looks: bool,
         lights: bool,
@@ -1797,12 +2023,19 @@ impl StageKind {
             moon_phase,
             full_lightmap,
             jitter,
+            world,
         );
         if kept {
             out += &crate::kept::reasons_wgsl();
         }
         let terrain = self.terrain();
-        out += &crate::inputs::declared(self.input(), light_source, lit, shaded && terrain);
+        out += &crate::inputs::declared(
+            self.input(),
+            entity_material,
+            light_source,
+            lit,
+            shaded && terrain,
+        );
         if matches!(self, StageKind::Material | StageKind::Entity) {
             out += &SURFACE.wgsl();
         }
@@ -1909,8 +2142,13 @@ pub const TEXTURE_SAMPLER_BINDING: u32 = 24;
 pub fn texture_declarations(textures: &[crate::manifest::PackTexture]) -> String {
     let mut out = String::new();
     for (i, t) in textures.iter().enumerate() {
+        let ty = if t.depth > 1 {
+            "texture_3d"
+        } else {
+            "texture_2d"
+        };
         out += &format!(
-            "@group({GROUP}) @binding({}) var {}: texture_2d<f32>;\n\
+            "@group({GROUP}) @binding({}) var {}: {ty}<f32>;\n\
              @group({GROUP}) @binding({}) var {}_sampler: sampler;\n",
             TEXTURE_BINDING + i as u32,
             t.id,
@@ -2026,8 +2264,9 @@ fn motion_at(texel: vec2<i32>) -> MotionData {
 ";
 
 /// The binding of a pack's first `[[resource]]` in group 3, a texture's last-frame version the
-/// next; the others after, two each.
-pub const KEPT_BINDING: u32 = 64;
+/// next; the others after, two each: `kept::MAX_RESOURCES` of them end at 127, clear of the
+/// scene's bindings (48 to 81).
+pub const KEPT_BINDING: u32 = 96;
 
 /// How a pass binds a kept resource.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2323,15 +2562,15 @@ pub fn lit_entries(entries: &str, argument: Option<&str>) -> String {
 /// each corner, in a varying the check's entry point has no room left for).
 const LIT_TINT_STUB: &str = ", horizon_decode(in.shaded.rgb * in.lightmap)";
 
-/// Whether the files of `pack` name `moon_phase` anywhere outside a comment, dead code included:
-/// only then does its `Frame` have the field, so a pack that doesn't is built from the WGSL it
-/// had before it.
+/// Whether the files of `pack` name `moon_phase` or `day_count` anywhere outside a comment, dead code
+/// included: only then does its `Frame` have the fields, so a pack that doesn't is built from the
+/// WGSL it had before them.
 pub fn names_moon_phase(pack: &Pack) -> bool {
     let named = |file: &str| {
         let text = pack.source(file).unwrap_or_default();
         identifiers(text)
             .iter()
-            .any(|(_, name)| *name == "moon_phase")
+            .any(|(_, name)| *name == "moon_phase" || *name == "day_count")
     };
     pack.manifest.files().into_iter().any(named)
 }
@@ -2362,15 +2601,45 @@ pub fn names_light_source(pack: &Pack) -> bool {
     files_name(pack, &LIGHT_SOURCE_NAMES)
 }
 
-/// Whether the files of `pack` name `full_lightmap`: only then does its `Frame` have the field.
+/// Whether the files of `pack` name `full_lightmap` or `darkness_factor`: only then does its
+/// `Frame` have both fields (`Frame::FULL_LIGHTMAP_FIELDS`).
 pub fn names_full_lightmap(pack: &Pack) -> bool {
-    files_name(pack, &["full_lightmap"])
+    files_name(pack, &["full_lightmap", "darkness_factor"])
 }
 
 /// Whether the files of `pack` name `jitter` or `previous_jitter`: only then does its `Frame`
 /// have both fields (`Frame::JITTER_FIELDS`).
 pub fn names_jitter(pack: &Pack) -> bool {
     files_name(pack, &["jitter", "previous_jitter"])
+}
+
+/// Whether the files of `pack` name one of `Frame::WORLD_FIELDS`: only then does its `Frame`
+/// have them.
+pub fn names_world(pack: &Pack) -> bool {
+    let fields = &crate::inputs::Frame::WGSL.fields[crate::inputs::Frame::WORLD_FIELDS];
+    files_name(pack, &fields.iter().map(|f| f.name).collect::<Vec<_>>())
+}
+
+/// Whether the files of `pack` name `entity_material`: only then does `EntityInput` have it
+/// (`inputs::ENTITY_MATERIAL`).
+pub fn names_entity_material(pack: &Pack) -> bool {
+    files_name(pack, &[crate::inputs::ENTITY_MATERIAL.name])
+}
+
+/// Whether the files of `pack` name `entity_normal_map` or `entity_specular_map`: only then does
+/// the entity stage have them, and its group the shared atlas's LabPBR maps (`ENTITY_MAPS`).
+pub fn names_entity_maps(pack: &Pack) -> bool {
+    files_name(pack, &["entity_normal_map", "entity_specular_map"])
+}
+
+/// Where the entity stage's constructor of `EntityInput` takes `entity_material` in a pack that
+/// names it, before `LIGHT_SOURCE_ARGUMENT`.
+pub const ENTITY_MATERIAL_ARGUMENT: &str = "@entity_material@";
+
+/// `entries` with `ENTITY_MATERIAL_ARGUMENT` filled in with `argument` (after a comma) for a pack
+/// that names the field, removed for one that doesn't (`None`).
+pub fn entity_material_entries(entries: &str, argument: Option<&str>) -> String {
+    entries.replace(ENTITY_MATERIAL_ARGUMENT, argument.unwrap_or_default())
 }
 
 /// Where an entry point's constructor of `MaterialInput` or `EntityInput` takes its
@@ -2473,8 +2742,11 @@ pub(crate) fn compose_traced(
     let shaded = names_shaded_tint(pack);
     let moon_phase = names_moon_phase(pack);
     let light = names_light_source(pack);
+    let entity_material = names_entity_material(pack);
     let full_lightmap = names_full_lightmap(pack);
     let jitter = names_jitter(pack);
+    // `dynamic_light` reads `camera_fraction`.
+    let world = names_world(pack) || pack.manifest.dynamic_lights;
     let lit = names_lit_tint(pack);
     // Only the stages whose own files name them: a pass that doesn't has no binding 80.
     let lights = rays && lights_on(pack) && names_lights(files.iter().map(source));
@@ -2492,8 +2764,10 @@ pub(crate) fn compose_traced(
         shaded,
         moon_phase,
         light,
+        entity_material,
         full_lightmap,
         jitter,
+        world,
         lit,
         looks,
         lights,
@@ -2501,7 +2775,8 @@ pub(crate) fn compose_traced(
     ) + &texture_declarations(&pack.manifest.textures);
     if matches!(kind, StageKind::Post | StageKind::Compute) {
         prelude += &post_target_declarations(&pack.manifest);
-        if m.post_opaque {
+        // The copies are taken after the deferred passes, which read the world as `scene_color`.
+        if m.post_opaque && !stage.is_some_and(|s| s.deferred) {
             prelude += &format!(
                 "@group({GROUP}) @binding({POST_OPAQUE_DEPTH_BINDING}) var opaque_depth: texture_depth_2d;\n\
                  @group({GROUP}) @binding({POST_OPAQUE_COLOR_BINDING}) var opaque_color: texture_2d<f32>;\n"
@@ -2522,6 +2797,36 @@ pub(crate) fn compose_traced(
     if kind == StageKind::Entity && pack.manifest.entity_surface {
         prelude += ENTITY_SURFACE;
     }
+    if kind == StageKind::Entity && names_entity_maps(pack) {
+        prelude += ENTITY_MAPS;
+    }
+    if kind == StageKind::Material && pack.manifest.surface_material {
+        prelude += SURFACE_MATERIAL;
+    }
+    if pack.manifest.surface_albedo {
+        match kind {
+            StageKind::Material => prelude += SURFACE_ALBEDO,
+            StageKind::Post | StageKind::Compute => prelude += POST_ALBEDO,
+            _ => {}
+        }
+    }
+    let shadow_stage = m.shadow.as_ref().is_some_and(|s| s.stage);
+    if kind == StageKind::Material && shadow_stage {
+        prelude += &shadow_stage_prelude();
+    }
+    if matches!(
+        kind,
+        StageKind::Material | StageKind::Entity | StageKind::Post | StageKind::Compute
+    ) {
+        prelude += &shadow_data_declarations(m);
+    }
+    if pack.manifest.dynamic_lights {
+        match kind {
+            StageKind::Material => prelude += dynamic_light!("reflection_sampler"),
+            StageKind::Entity => prelude += dynamic_light!("block_light_sampler"),
+            _ => {}
+        }
+    }
     if let Some(stage) = stage {
         prelude += &kept_declarations(m, stage);
     }
@@ -2532,13 +2837,18 @@ pub(crate) fn compose_traced(
     let entries = |text: &str| {
         let stub = light.then(|| light_source_stub(kind));
         let lit = lit_entries(&shaded_entries(text, shaded), lit.then_some(LIT_TINT_STUB));
-        light_source_entries(&lit, stub)
+        let material = entity_material_entries(&lit, entity_material.then_some(", 0u"));
+        light_source_entries(&material, stub)
     };
-    if kind == StageKind::Material && m.displacement.is_some() {
-        push(
-            "<entries>",
-            &(entries(kind.entries()) + DISPLACEMENT_ENTRIES),
-        );
+    if kind == StageKind::Material && (m.displacement.is_some() || shadow_stage) {
+        let mut text = entries(kind.entries());
+        if m.displacement.is_some() {
+            text += DISPLACEMENT_ENTRIES;
+        }
+        if shadow_stage {
+            text += SHADOW_ENTRIES;
+        }
+        push("<entries>", &text);
     } else if let (StageKind::Compute | StageKind::BeforeWorld, Some(stage)) = (kind, stage) {
         push("<entries>", &compute_entries(stage));
     } else if kind == StageKind::Post && stage.is_some_and(|s| s.output.is_some()) {
@@ -2549,9 +2859,14 @@ pub(crate) fn compose_traced(
     composed
 }
 
-/// Whether a material stage's `source` (with its prelude) calls `set_surface` itself, and so
-/// needs the surface target, which a pack without it doesn't pay for.
+/// Whether a material stage's `source` (with its prelude) calls `set_surface`,
+/// `set_surface_material` or `set_surface_albedo` itself, and so needs the surface target, which
+/// a pack without any doesn't pay for.
 pub fn calls_set_surface(source: &str) -> bool {
     let call = "set_surface(";
     source.matches(call).count() > MATERIAL_HELPERS.matches(call).count()
+        || source.matches("set_surface_material(").count()
+            > source.matches("fn set_surface_material(").count()
+        || source.matches("set_surface_albedo(").count()
+            > source.matches("fn set_surface_albedo(").count()
 }
