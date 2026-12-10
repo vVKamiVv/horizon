@@ -311,6 +311,11 @@ no shadow into a pack's shadow map yet, and the first-person hand has no stage.
 
 ## Changelog
 
+- 2026-12-10: API 0.2 (addition, experimental): `[[materials]] blocks` take block tags, `#name` or
+  `#namespace:name` (`#logs`, `#c:ores`), resolved against the world's tags, a server's when connected. The first
+  entry that matches wins, a tag's blocks where the tag stands. A pack that names a tag is built again when the
+  world's tags change, one still building too. A tag that isn't a name (`#`, `##logs`, `#:logs`) refuses the pack
+  (#21380).
 - 2026-12-07: API 0.2 (fix, experimental): a resource pack's LabPBR maps past the device's layers per array (2048)
   now reach `block_normal_map`, `block_specular_map`, `hit_normal_map` and `[displacement]`. The engine stacks the
   arrays into one texture per map for Horizon packs the first time one needs them. Before, every layer past the
